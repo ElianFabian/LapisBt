@@ -310,15 +310,17 @@ internal class BluetoothDeviceRpc(
 					}
 					processPacket(packet)
 				}
+				if (!_isDisposed) throw IOException("RPC packet reader closed unexpectedly")
 			}
 			catch (e: Throwable) {
-				if (e is CancellationException) throw e
+				ensureActive()
+				if (_isDisposed) return@launch
 				val lastRequestId = _serverRequests.keys.lastOrNull()
 				logger.error(TAG, e) {
 					"Error in remoteCompletePackets loop($isActive): $lastRequestId"
 				}
 				internalAllRequestsFailed(e)
-				if (e is LapisEncryptionException || e is LapisHandshakeException || e is RpcPacketFormatException) {
+				if (!_isDisposed) {
 					lapisBt.disconnectFromDevice(deviceAddress)
 				}
 			}
@@ -567,11 +569,11 @@ internal class BluetoothDeviceRpc(
 		sendPacket(LapisRpcPacket.ErrorResponse(requestId, message))
 	}
 
-	fun notifyClientCancellation(requestId: Int, sending: Job) {
-		sending.cancel()
+	fun notifyClientCancellation(requestId: Int, sending: Job? = null) {
+		sending?.cancel()
 		_scope.launch {
 			try {
-				sending.join()
+				sending?.join()
 				interceptor.interceptOutgoingCancellation(deviceAddress = deviceAddress, requestId = requestId)
 				sendPacket(LapisRpcPacket.Cancellation(requestId))
 			}
@@ -901,11 +903,21 @@ internal class BluetoothDeviceRpc(
 			"Found pending method for response with id ${response.requestId}: ${method.name}, return type: ${method.returnType}, return type kotlin: ${method.returnType.kotlin}, generic return type: ${method.genericReturnType}"
 		}
 
-		val outputType = adapter.getOutputType(method)
-
-		val serializer = serializationStrategy.serializerForClass(outputType) ?: error("No serializer found for return type: ${method.returnType.kotlin}")
-
-		val deserializedResult = serializer.deserialize(ByteArrayInputStream(response.rawData))
+		val deserializedResult = try {
+			val outputType = adapter.getOutputType(method)
+			val serializer = serializationStrategy.serializerForClass(outputType)
+				?: error("No serializer found for return type: $outputType")
+			serializer.deserialize(ByteArrayInputStream(response.rawData))
+		}
+		catch (e: Exception) {
+			currentCoroutineContext().ensureActive()
+			if (retireClientRequest(response.requestId)) {
+				val failure = LapisRemoteException("Invalid RPC response data for '${method.name}'").apply { initCause(e) }
+				adapter.onErrorMessage(response.requestId, failure)
+				notifyClientCancellation(response.requestId)
+			}
+			return
+		}
 
 		val lapisResponse = LapisResponse(
 			requestId = response.requestId,

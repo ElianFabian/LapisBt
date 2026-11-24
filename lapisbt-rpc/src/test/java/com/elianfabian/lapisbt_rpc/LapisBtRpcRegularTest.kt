@@ -81,6 +81,7 @@ class LapisBtRpcRegularTest {
 		phoneMetadataProvider: LapisMetadataProvider<Any?>? = null,
 		peripheralMetadataProvider: LapisMetadataProvider<Any?>? = null,
 		phoneSerializationStrategy: LapisSerializationStrategy? = null,
+		peripheralSerializationStrategy: LapisSerializationStrategy? = null,
 		phoneInterceptor: LapisInterceptor? = null,
 		peripheralInterceptor: LapisInterceptor? = null,
 	) {
@@ -95,6 +96,7 @@ class LapisBtRpcRegularTest {
 			peripheral.lapisBt,
 			interceptor = peripheralInterceptor,
 			metadataProvider = peripheralMetadataProvider,
+			serializationStrategy = peripheralSerializationStrategy,
 			logger = LapisLogger.console(),
 		)
 
@@ -155,6 +157,46 @@ class LapisBtRpcRegularTest {
 		assertThat(failure).isInstanceOf(LapisRemoteException::class.java)
 		assertThat(failure?.message).isEqualTo("Invalid RPC request data")
 		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+	}
+
+	@Test
+	fun `invalid response ends the stream without closing other calls`() = runTest(timeout = 6.seconds) {
+		val truncatedInt = object : LapisSerializer<Int> {
+			override fun serialize(stream: OutputStream, data: Int) {
+				stream.write(data)
+			}
+
+			override fun deserialize(stream: InputStream): Int = IntSerializer.deserialize(stream)
+		}
+		setupConnection(peripheralSerializationStrategy = object : LapisSerializationStrategy {
+			override fun serializerForClass(type: KClass<*>): LapisSerializer<*>? =
+				if (type == Int::class) truncatedInt else null
+		})
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+
+		val failure = runCatching { client.holdStream().toList() }.exceptionOrNull()
+
+		assertThat(failure).isInstanceOf(LapisRemoteException::class.java)
+		assertThat(failure?.message).contains("Invalid RPC response data")
+		serviceImpl.holdStreamFinished.await()
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+	}
+
+	@Test
+	fun `an unexpected reader failure disconnects and releases pending calls`() = runTest(timeout = 6.seconds) {
+		setupConnection(phoneInterceptor = object : LapisInterceptor {
+			override suspend fun interceptIncomingResponse(deviceAddress: BluetoothDevice.Address, response: LapisResponse) {
+				if (response.data == "Hello") error("Test reader failure")
+			}
+		})
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+		val pending = async { runCatching { client.holdCall() }.exceptionOrNull() }
+		serviceImpl.holdCallStarted.await()
+
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+		assertThat(pending.await()).hasMessageThat().contains("Test reader failure")
+		phone.lapisBt.connectedDevices.first { devices -> devices.none { it.address == peripheral.address } }
+		assertThat(runCatching { client.noParamWithReturn() }.exceptionOrNull()).isInstanceOf(DeviceNotConnectedException::class.java)
 	}
 
 	@Test

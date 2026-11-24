@@ -8,7 +8,7 @@ Ship the fixes to the existing libraries first. Then give each RFCOMM connection
 
 | Area | Verified locally | Still open |
 | --- | --- | --- |
-| RPC framing and call lifecycle (1–2) | Boundary round-trips with and without AES-GCM, fixed wire bytes, compression, atomic packet enqueue on cancellation, empty streams, errors, late replies, and simulated disconnects | Verify that a rejected response value leaves the connection usable. |
+| RPC framing and call lifecycle (1–2) | Boundary round-trips with and without AES-GCM, fixed wire bytes, compression, atomic packet enqueue on cancellation, empty streams, errors, late replies, isolated response decoding failures, and simulated disconnects | Run the two-phone RPC harness. |
 | RPC encryption (3) | Pinning, handshake failure, and policy retention across simulated reconnects | Verify reconnection on physical phones using the test harness. |
 | Core Bluetooth (4–5) | Socket ownership, retry and cancellation, byte preservation, permission denial and revocation, radio-off results, and the Android factory on a host without a Bluetooth service | Run the radio-off and reconnect scenarios with two physical phones. ADB currently detects one. |
 
