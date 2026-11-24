@@ -37,6 +37,8 @@ internal class LapisBtRpcImpl(
 	private val _bluetoothClientServicesByAddress = ConcurrentHashMap<BluetoothDevice.Address, ConcurrentHashMap<KClass<*>, Any>>()
 	private val _bluetoothServerServiceByAddress = ConcurrentHashMap<BluetoothDevice.Address, ConcurrentHashMap<KClass<*>, Any>>()
 	private val _bluetoothDeviceRpcByAddress = ConcurrentHashMap<BluetoothDevice.Address, BluetoothDeviceRpc>()
+	private val _encryptionByAddress = mutableMapOf<BluetoothDevice.Address, LapisEncryption>()
+	private val _peerLock = Any()
 
 	private val _serviceWaiters = ConcurrentHashMap<Pair<BluetoothDevice.Address, String>, MutableList<CompletableDeferred<Any>>>()
 
@@ -245,24 +247,28 @@ internal class LapisBtRpcImpl(
 	}
 
 	override fun setEncryption(deviceAddress: BluetoothDevice.Address, encryption: LapisEncryption?) {
-		checkIsNotDisposed()
-		val rpc = getOrCreateBluetoothDeviceRpc(deviceAddress)
-		rpc.setEncryption(encryption)
+		synchronized(_peerLock) {
+			checkIsNotDisposed()
+			if (encryption == null) {
+				_encryptionByAddress.remove(deviceAddress)
+			}
+			else {
+				_encryptionByAddress[deviceAddress] = encryption
+			}
+			_bluetoothDeviceRpcByAddress[deviceAddress]?.setEncryption(encryption)
+		}
 	}
 
 	override fun dispose() {
-		if (_isDisposed) {
-			return
+		val bridges = synchronized(_peerLock) {
+			if (_isDisposed) return
+			_isDisposed = true
+			_encryptionByAddress.clear()
+			_bluetoothDeviceRpcByAddress.values.toList().also { _bluetoothDeviceRpcByAddress.clear() }
 		}
-
-		_isDisposed = true
 
 		_scope.cancel()
-
-		_bluetoothDeviceRpcByAddress.forEach { (_, bridge) ->
-			bridge.dispose()
-		}
-		_bluetoothDeviceRpcByAddress.clear()
+		bridges.forEach { it.dispose() }
 
 		_bluetoothClientServicesByAddress.clear()
 
@@ -277,8 +283,9 @@ internal class LapisBtRpcImpl(
 	}
 
 
-	private fun getOrCreateBluetoothDeviceRpc(deviceAddress: BluetoothDevice.Address): BluetoothDeviceRpc {
-		return _bluetoothDeviceRpcByAddress.getOrPut(deviceAddress) {
+	private fun getOrCreateBluetoothDeviceRpc(deviceAddress: BluetoothDevice.Address): BluetoothDeviceRpc = synchronized(_peerLock) {
+		checkIsNotDisposed()
+		_bluetoothDeviceRpcByAddress.getOrPut(deviceAddress) {
 			val packetProcessor = createPacketProcessor(deviceAddress)
 
 			BluetoothDeviceRpc(
@@ -291,6 +298,7 @@ internal class LapisBtRpcImpl(
 				metadataProvider = metadataProvider,
 				packetProcessor = packetProcessor,
 				logger = logger,
+				initialEncryption = _encryptionByAddress[deviceAddress],
 			)
 		}
 	}
@@ -311,8 +319,11 @@ internal class LapisBtRpcImpl(
 	}
 
 	private fun handleDeviceDisconnected(deviceAddress: BluetoothDevice.Address) {
-		_bluetoothDeviceRpcByAddress.remove(deviceAddress)?.dispose()
-		_bluetoothClientServicesByAddress.remove(deviceAddress)
+		val bridge = synchronized(_peerLock) {
+			_bluetoothClientServicesByAddress.remove(deviceAddress)
+			_bluetoothDeviceRpcByAddress.remove(deviceAddress)
+		}
+		bridge?.dispose()
 	}
 
 	private fun checkIsNotDisposed() {

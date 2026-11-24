@@ -4,6 +4,7 @@ import com.elianfabian.LapisBtRpcConfig
 import com.elianfabian.lapisbt.LapisBt
 import com.elianfabian.lapisbt.annotation.InternalBluetoothReflectionApi
 import com.elianfabian.lapisbt.logger.LapisLogger
+import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.lapisbt_rpc.annotation.LapisMethod
 import com.elianfabian.lapisbt_rpc.annotation.LapisParam
 import com.elianfabian.lapisbt_rpc.annotation.LapisRpc
@@ -12,8 +13,10 @@ import com.elianfabian.lapisbt_rpc.util.LapisKeyExchange
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -95,6 +98,60 @@ class LapisBtRpcEncryptionTest {
 		phoneRpc.dispose()
 		peripheralRpc.dispose()
 		environment.dispose()
+	}
+
+	@Test
+	fun `pinned automatic encryption is negotiated again after reconnect`() = runTest(timeout = 10.seconds) {
+		val environment = LapisBt.newSimulatedBluetoothEnvironment(createLogger = { LapisLogger.Silent })
+		val phone = environment.createDevice()
+		val peripheral = environment.createDevice()
+		val keys = Channel<ByteArray>(Channel.UNLIMITED)
+		val phoneRpc = LapisBtRpc.newInstance(phone.lapisBt, logger = LapisLogger.Silent, interceptor = object : LapisInterceptor {
+			override suspend fun interceptHandshakeSuccess(
+				deviceAddress: BluetoothDevice.Address,
+				remotePublicKeyBytes: ByteArray,
+				sharedSecret: ByteArray,
+				sessionKey: ByteArray?,
+			) {
+				keys.send(checkNotNull(sessionKey).copyOf())
+			}
+		})
+		val peripheralRpc = LapisBtRpc.newInstance(peripheral.lapisBt, logger = LapisLogger.Silent)
+		val peripheralKey = LapisEncryption.generateKeyPair()
+		try {
+			phoneRpc.setEncryption(peripheral.address, LapisEncryption.automatic(LapisEncryption.calculatePublicKeyHash(peripheralKey.public)))
+			peripheralRpc.setEncryption(phone.address, LapisEncryption.automatic(keyPair = peripheralKey))
+			peripheralRpc.registerBluetoothServerService<SecureService>(phone.address, SecureServiceImpl())
+
+			suspend fun connect(): SecureService {
+				val listener = backgroundScope.launch {
+					peripheral.lapisBt.startBluetoothServerWithoutPairing("SecureService", serviceUuid)
+				}
+				peripheral.lapisBt.activeBluetoothServersUuids.first { serviceUuid in it }
+				assertThat(phone.lapisBt.connectToDeviceWithoutPairing(peripheral.address, serviceUuid))
+					.isInstanceOf(LapisBt.ConnectionResult.ConnectionEstablished::class.java)
+				listener.join()
+				return phoneRpc.getOrCreateBluetoothClientService<SecureService>(peripheral.address)
+			}
+
+			val first = connect()
+			assertThat(first.echo("first")).isEqualTo("first")
+			val firstKey = keys.receive()
+
+			assertThat(phone.lapisBt.disconnectFromDevice(peripheral.address)).isTrue()
+			peripheral.lapisBt.connectedDevices.first { it.isEmpty() }
+
+			val second = connect()
+			assertThat(second).isNotSameInstanceAs(first)
+			assertThat(second.echo("second")).isEqualTo("second")
+			assertThat(keys.receive()).isNotEqualTo(firstKey)
+		}
+		finally {
+			phoneRpc.dispose()
+			peripheralRpc.dispose()
+			environment.dispose()
+			keys.close()
+		}
 	}
 
 	@Test

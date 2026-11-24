@@ -85,6 +85,7 @@ internal class BluetoothDeviceRpc(
 	private val serializationStrategy: LapisSerializationStrategy,
 	private val metadataProvider: LapisMetadataProvider<Any?>,
 	private val logger: LapisLogger,
+	initialEncryption: LapisEncryption?,
 ) {
 	private val _scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -120,6 +121,7 @@ internal class BluetoothDeviceRpc(
 
 
 	init {
+		if (initialEncryption != null) setEncryption(initialEncryption)
 		logger.debug(TAG) {
 			"$deviceAddress: Starting..."
 		}

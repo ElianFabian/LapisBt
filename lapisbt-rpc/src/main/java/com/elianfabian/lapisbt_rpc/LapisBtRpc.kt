@@ -69,6 +69,7 @@ public interface LapisBtRpc {
 	 *
 	 * Once set, all outgoing packets will be encrypted and all incoming packets marked as
 	 * encrypted will be decrypted using the provided [encryption].
+	 * The setting is retained across connections for as long as this RPC instance is active.
 	 *
 	 * @param deviceAddress The MAC address of the remote device.
 	 * @param encryption The encryption implementation to use, or null to disable encryption.
