@@ -25,6 +25,7 @@ import com.elianfabian.lapisbt.util.toModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -42,8 +43,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
@@ -52,6 +53,7 @@ import java.io.OutputStream
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.resumeWithException
 import kotlin.math.log
 import kotlin.time.Duration
 
@@ -1304,11 +1306,15 @@ internal class LapisBtImpl(
 
 		_bluetoothServerSocketByServiceUuid[serviceUuid] = serverSocket
 
-		val clientSocket = serverSocket.tryAccept()
-
-		serverSocket.close()
-		_bluetoothServerSocketByServiceUuid.remove(serviceUuid)
-		_activeBluetoothServersUuids.update { it - serviceUuid }
+		val clientSocket = try {
+			serverSocket.tryAccept()
+		}
+		finally {
+			if (_bluetoothServerSocketByServiceUuid.remove(serviceUuid, serverSocket)) {
+				_activeBluetoothServersUuids.update { it - serviceUuid }
+			}
+			closeSocket { serverSocket.close() }
+		}
 
 		if (clientSocket == null) {
 			return LapisBt.ConnectionResult.CouldNotConnect
@@ -1394,36 +1400,33 @@ internal class LapisBtImpl(
 			"connectToDeviceInternal($deviceAddress): attempting to connect socket..."
 		}
 		_skipDisconnectionEventForDevices.add(deviceAddress)
-		val isConnectionSuccessFull = try {
-			clientSocket.tryConnect(
+		var connected = false
+		try {
+			connected = clientSocket.tryConnect(
 				maxRetries = maxRetries,
 				retryDelay = retryDelay,
 			)
 		}
+		catch (e: CancellationException) {
+			throw e
+		}
 		catch (e: Exception) {
 			logger.error(TAG, e) { "connectToDeviceInternal($deviceAddress): Unexpected crash during connection loop" }
-			false
 		}
 		finally {
 			_skipDisconnectionEventForDevices.remove(deviceAddress)
-		}
-		logger.info(TAG) {
-			"connectToDeviceInternal($deviceAddress): connection attempt result: success=$isConnectionSuccessFull"
-		}
-
-		if (!isConnectionSuccessFull) {
-			if (_clientSocketByAddress.remove(deviceAddress, clientSocket)) {
-				try {
-					clientSocket.close()
-				}
-				catch (e: IOException) {
-					logger.error(TAG, e) { "Failed to close unsuccessful connection to $deviceAddress" }
-				}
+			if (!connected && _clientSocketByAddress.remove(deviceAddress, clientSocket)) {
+				closeSocket { clientSocket.close() }
 				updateDeviceInAllLists(deviceAddress) { device ->
 					device.copy(connectionState = BluetoothDevice.ConnectionState.Disconnected)
 				}
 			}
+		}
+		logger.info(TAG) {
+			"connectToDeviceInternal($deviceAddress): connection attempt result: success=$connected"
+		}
 
+		if (!connected) {
 			return LapisBt.ConnectionResult.CouldNotConnect
 		}
 
@@ -1452,51 +1455,16 @@ internal class LapisBtImpl(
 
 
 	private suspend fun LapisBluetoothServerSocket.tryAccept(): LapisBluetoothSocket? {
-		return withContext(Dispatchers.IO) {
-			// Maybe we should set onCancelling = true
-			val cancelHandler = coroutineContext.job.invokeOnCompletion { throwable ->
-				if (throwable !is CancellationException) {
-					return@invokeOnCompletion
-				}
-				try {
-					logger.debug(TAG) {
-						"tryAccept: closing server socket because the operation was cancelled"
-					}
-					this@tryAccept.close()
-				}
-				catch (e: IOException) {
-					logger.error(TAG, e) {
-						"tryAccept: error closing server socket"
-					}
-				}
-			}
-
-			val clientSocket = try {
-				ensureActive()
-				// If device is not paired it will show a pop-up dialog to pair it
-				accept()
-			}
-			catch (e: IOException) {
-				logger.error(TAG, e) {
-					"tryAccept: accept failed"
-				}
-				null
-			}
-			finally {
-				cancelHandler.dispose()
-			}
-
-			if (clientSocket == null) {
-				close()
-				return@withContext null
-			}
-
-			val address = BluetoothDevice.Address(clientSocket.remoteDevice.address)
-			logger.info(TAG) {
-				"tryAccept: accepted incoming connection from $address"
-			}
-
-			return@withContext clientSocket
+		return try {
+			awaitSocketOperation(
+				close = { close() },
+				discard = { socket -> closeSocket { socket.close() } },
+				operation = { accept() },
+			)
+		}
+		catch (e: IOException) {
+			logger.error(TAG, e) { "tryAccept: accept failed" }
+			null
 		}
 	}
 
@@ -1504,56 +1472,55 @@ internal class LapisBtImpl(
 		maxRetries: Int,
 		retryDelay: Duration,
 	): Boolean {
-		return withContext(Dispatchers.IO) {
-			val cancelHandler = coroutineContext.job.invokeOnCompletion { throwable ->
-				if (throwable is CancellationException) {
-					runCatching { this@tryConnect.close() }
-				}
+		val totalAttempts = maxRetries + 1
+		for (attempt in 1..totalAttempts) {
+			if (attempt > 1) {
+				// Give the Android stack time to recover before retrying.
+				delay(retryDelay)
 			}
-
 			try {
-				val totalAttempts = maxRetries + 1
-
-				for (attempt in 1..totalAttempts) {
-					ensureActive()
-
-					try {
-						if (attempt > 1) {
-							logger.debug(TAG) {
-								"tryConnect: Attempt $attempt/$totalAttempts, retrying socket connection..."
-							}
-							// Giving the Android Bluetooth stack some time to recover before retrying
-							delay(retryDelay)
-							ensureActive()
-						}
-
-						// If device is not paired it will show a pop-up dialog to pair it (if the connection is done securely)
-						connect()
-						return@withContext true
-					}
-					catch (e: IOException) {
-						val message = e.message.orEmpty()
-						logger.error(TAG, e) { "tryConnect: Attempt $attempt/$totalAttempts failed. Message: $message" }
-
-						val isTimeoutError = message.contains("read failed, socket might closed or timeout")
-						val hasRemainingRetries = attempt < totalAttempts
-
-						// We only retry if it's the specific timeout error, and we haven't exhausted our attempts
-						if (!isTimeoutError || !hasRemainingRetries) {
-							if (message == "socket closed") {
-								return@withContext false
-							}
-							break
-						}
-					}
+				awaitSocketOperation(close = { close() }, operation = { connect() })
+				return true
+			}
+			catch (e: IOException) {
+				val message = e.message.orEmpty()
+				logger.error(TAG, e) { "tryConnect: Attempt $attempt/$totalAttempts failed. Message: $message" }
+				if (!message.contains("read failed, socket might closed or timeout")) {
+					break
 				}
+			}
+		}
+		logger.warning(TAG) { "tryConnect failed after $totalAttempts attempts" }
+		return false
+	}
 
-				logger.warning(TAG) { "tryConnect failed after $totalAttempts attempts" }
-				return@withContext false
+	@OptIn(ExperimentalCoroutinesApi::class)
+	private suspend fun <T> awaitSocketOperation(
+		close: () -> Unit,
+		discard: (T) -> Unit = {},
+		operation: () -> T,
+	): T = suspendCancellableCoroutine { continuation ->
+		// Closing the socket unblocks Android's blocking connect or accept call.
+		continuation.invokeOnCancellation { closeSocket(close) }
+		Dispatchers.IO.dispatch(continuation.context, Runnable {
+			if (!continuation.isActive) return@Runnable
+			val result = try {
+				operation()
 			}
-			finally {
-				cancelHandler.dispose()
+			catch (e: Throwable) {
+				continuation.resumeWithException(e)
+				return@Runnable
 			}
+			continuation.resume(result) { discard(result) }
+		})
+	}
+
+	private fun closeSocket(close: () -> Unit) {
+		try {
+			close()
+		}
+		catch (e: IOException) {
+			logger.error(TAG, e) { "Failed to close RFCOMM socket" }
 		}
 	}
 
