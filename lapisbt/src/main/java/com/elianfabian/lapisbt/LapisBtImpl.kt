@@ -502,6 +502,7 @@ internal class LapisBtImpl(
 
 	override fun startDevicePairing(deviceAddress: BluetoothDevice.Address): Boolean {
 		checkIsNotDisposed()
+		if (!isBluetoothClassicSupported) return false
 
 		logger.debug(TAG) {
 			"startDevicePairing($deviceAddress): Starting process..."
@@ -530,6 +531,7 @@ internal class LapisBtImpl(
 			"unpairDevice($deviceAddress): Unpairing..."
 		}
 		checkIsNotDisposed()
+		if (!isBluetoothClassicSupported) return false
 
 		val device = lapisAdapter.getRemoteDevice(deviceAddress.value)
 
@@ -544,6 +546,7 @@ internal class LapisBtImpl(
 	@InternalBluetoothReflectionApi
 	override fun cancelPairingAttempt(deviceAddress: BluetoothDevice.Address): Boolean {
 		checkIsNotDisposed()
+		if (!isBluetoothClassicSupported) return false
 
 		val device = lapisAdapter.getRemoteDevice(deviceAddress.value)
 
@@ -682,6 +685,8 @@ internal class LapisBtImpl(
 		deviceAddress: BluetoothDevice.Address,
 		timeout: Duration,
 	): List<UUID>? = coroutineScope {
+		checkIsNotDisposed()
+		if (!isBluetoothClassicSupported) return@coroutineScope null
 		logger.debug(TAG) { "getUuidsWithSdp($deviceAddress): Fetching UUIDs..." }
 
 		// Can't call fetchUuidsWithSdp while there's an active discovery

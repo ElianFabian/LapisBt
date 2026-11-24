@@ -2,6 +2,8 @@ package com.elianfabian.lapisbt.abstraction.impl
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.LocationManager
@@ -13,12 +15,14 @@ internal class AndroidHelperImpl(
 	private val context: Context,
 ) : AndroidHelper {
 
+	val bluetoothAdapter: BluetoothAdapter? = context.findBluetoothAdapter()
+
 	override fun getApiLevel(): Int {
 		return getApiLevelInternal()
 	}
 
 	override fun isBluetoothClassicSupported(): Boolean {
-		return context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
+		return bluetoothAdapter != null && context.packageManager.hasSystemFeature(PackageManager.FEATURE_BLUETOOTH)
 	}
 
 	override fun isBluetoothConnectGranted(): Boolean {
@@ -59,3 +63,6 @@ internal class AndroidHelperImpl(
 		return Build.VERSION.SDK_INT
 	}
 }
+
+internal fun Context.findBluetoothAdapter(): BluetoothAdapter? =
+	(getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter

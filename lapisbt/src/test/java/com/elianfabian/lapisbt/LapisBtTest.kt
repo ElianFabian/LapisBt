@@ -1,10 +1,13 @@
 package com.elianfabian.lapisbt
 
+import android.app.Application
+import android.content.Context
 import com.elianfabian.lapisbt.annotation.InternalBluetoothReflectionApi
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothAdapter
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothDevice
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothSocket
 import com.elianfabian.lapisbt.logger.LapisLogger
+import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.lapisbt.simulated.SimulatedAndroidHelper
 import com.elianfabian.lapisbt.simulated.SimulatedBluetoothConfiguration
 import com.elianfabian.lapisbt.simulated.SimulatedBluetoothEnvironment
@@ -55,6 +58,29 @@ class LapisBtTest {
 	}
 
 	// --- Multi-Device Tests ---
+
+	@Test
+	fun `Android factory reports unsupported when Bluetooth service is absent`() = runTest {
+		val application = object : Application() {
+			override fun getApplicationContext(): Context = this
+			override fun getSystemService(name: String): Any? = null
+		}
+		val lapisBt = LapisBt.newInstance(application)
+		val peer = BluetoothDevice.Address("00:11:22:33:44:55")
+		val uuid = UUID.randomUUID()
+		try {
+			assertThat(lapisBt.isBluetoothClassicSupported).isFalse()
+			assertThat(lapisBt.state.value).isEqualTo(LapisBt.BluetoothState.Off)
+			assertThat(lapisBt.startScan()).isEqualTo(LapisBt.ScanResult.BluetoothNotSupported)
+			assertThat(lapisBt.connectToDevice(peer, uuid)).isEqualTo(LapisBt.ConnectionResult.BluetoothNotSupported)
+			assertThat(lapisBt.startBluetoothServer("Test", uuid)).isEqualTo(LapisBt.ConnectionResult.BluetoothNotSupported)
+			assertThat(lapisBt.startDevicePairing(peer)).isFalse()
+			assertThat(lapisBt.getUuidsWithSdp(peer)).isNull()
+		}
+		finally {
+			lapisBt.dispose()
+		}
+	}
 
 	@Test
 	fun `devices can discover each other`() = runTest {

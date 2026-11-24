@@ -1,12 +1,12 @@
 package com.elianfabian.lapisbt.simulated
 
-import android.bluetooth.BluetoothManager
 import android.content.Context
 import com.elianfabian.lapisbt.LapisBt
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothAdapter
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothDevice
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothServerSocket
 import com.elianfabian.lapisbt.abstraction.impl.LapisBluetoothAdapterImpl
+import com.elianfabian.lapisbt.abstraction.impl.findBluetoothAdapter
 import java.util.UUID
 
 internal class SimulatedLapisBluetoothAdapter(
@@ -18,7 +18,7 @@ internal class SimulatedLapisBluetoothAdapter(
 
 	private val _realAdapter = if (context != null) {
 		LapisBluetoothAdapterImpl(
-			adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter,
+			adapter = context.findBluetoothAdapter(),
 		)
 	}
 	else null

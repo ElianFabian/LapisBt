@@ -1,6 +1,5 @@
 package com.elianfabian.lapisbt
 
-import android.bluetooth.BluetoothManager
 import android.content.Context
 import com.elianfabian.lapisbt.abstraction.impl.AndroidHelperImpl
 import com.elianfabian.lapisbt.abstraction.impl.LapisBluetoothAdapterImpl
@@ -273,6 +272,8 @@ public interface LapisBt {
 	 *
 	 * It will first check the internal state of processed bluetooth devices
 	 * to find it, otherwise it will call [android.bluetooth.BluetoothAdapter.getRemoteDevice].
+	 *
+	 * @throws IllegalStateException if the Android Bluetooth adapter is unavailable.
 	 */
 	public fun getRemoteDevice(deviceAddress: BluetoothDevice.Address): BluetoothDevice
 
@@ -539,11 +540,10 @@ public interface LapisBt {
 			logger: LapisLogger = LapisLogger.Silent,
 		): LapisBt {
 			val appContext = context.applicationContext
-			val bluetoothManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
 			val androidHelper = AndroidHelperImpl(appContext)
 
 			return LapisBtImpl(
-				lapisAdapter = LapisBluetoothAdapterImpl(bluetoothManager.adapter),
+				lapisAdapter = LapisBluetoothAdapterImpl(androidHelper.bluetoothAdapter),
 				androidHelper = androidHelper,
 				bluetoothEvents = LapisBluetoothEventsImpl(
 					context = appContext,
