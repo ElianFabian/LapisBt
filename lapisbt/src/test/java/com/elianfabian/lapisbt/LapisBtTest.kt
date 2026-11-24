@@ -394,6 +394,25 @@ class LapisBtTest {
 	}
 
 	@Test
+	fun `first launch without Nearby Devices permission leaves Bluetooth usable after grant`() = runTest {
+		val device = environment.createDevice(
+			config = SimulatedBluetoothConfiguration(apiLevel = 31, isBluetoothConnectGranted = false, isBluetoothScanGranted = false),
+		)
+		val peer = environment.createDevice()
+		val uuid = UUID.randomUUID()
+		val lapisBt = device.lapisBt
+
+		assertThat(lapisBt.isBluetoothClassicSupported).isTrue()
+		assertThat(lapisBt.isScanning.value).isFalse()
+		assertThat(lapisBt.startScan()).isEqualTo(LapisBt.ScanResult.MissingBluetoothScanPermission)
+		assertThat(lapisBt.connectToDevice(peer.address, uuid)).isEqualTo(LapisBt.ConnectionResult.MissingPermission)
+		assertThat(lapisBt.startBluetoothServer("Test", uuid)).isEqualTo(LapisBt.ConnectionResult.MissingPermission)
+
+		device.setPermissions(connect = true, scan = true)
+		assertThat(lapisBt.startScan()).isEqualTo(LapisBt.ScanResult.Success)
+	}
+
+	@Test
 	fun `initializing with connect permission only does not read scan state`() = runTest {
 		val device = environment.createDevice(config = SimulatedBluetoothConfiguration(isBluetoothScanGranted = false))
 		assertThat(device.lapisBt.isScanning.value).isFalse()

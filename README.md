@@ -64,6 +64,17 @@ The RPC layer allows you to define a Kotlin interface and call its methods on a 
 
 ### 1. Core Bluetooth Usage (`LapisBt`)
 
+#### Availability and permissions
+
+On Android 12 or newer, request Nearby devices access before scanning or making an RFCOMM connection. Request `BLUETOOTH_SCAN` for discovery and `BLUETOOTH_CONNECT` to connect or listen. On older Android versions, scanning may require location permission and enabled location services. [Android Bluetooth permissions](https://developer.android.com/develop/connectivity/bluetooth/bt-permissions)
+
+| Condition | LapisBt behavior |
+| --- | --- |
+| Required permission is missing | `startScan()` returns a permission-specific `ScanResult`. Connecting or listening without Connect permission returns `ConnectionResult.MissingPermission`. Retry after the grant using the same instance. |
+| Permission is revoked during a scan or socket operation | The library handles the permission failure. Scan revocation clears scan state, and a denied connect or accept returns `ConnectionResult.MissingPermission`. |
+| Bluetooth is off and the required permissions are granted | Scan and connection attempts return `BluetoothDisabled`. |
+| The device has no Bluetooth Classic adapter | `isBluetoothClassicSupported` is false, and scan and connection attempts return `BluetoothNotSupported`. |
+
 #### Initialization and State Observation
 
 Run the observers in a scope owned by your screen or service, such as `viewModelScope` in a ViewModel. The examples use `scope` for that scope.

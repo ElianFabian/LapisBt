@@ -6,6 +6,8 @@ import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.FIRST_F
 import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.FIRST_FRAGMENT_PAYLOAD_CAPACITY
 import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.FRAGMENT_PAYLOAD_CAPACITY
 import com.elianfabian.lapisbt_rpc.model.CompleteBluetoothPacket
+import com.elianfabian.lapisbt_rpc.model.LapisRpcPacket
+import com.elianfabian.lapisbt_rpc.serializer.LapisPacketSerializer
 import com.elianfabian.lapisbt_rpc.util.CompressionUtil
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CompletableDeferred
@@ -132,10 +134,64 @@ class LapisPacketProcessorTest {
 	@Test
 	fun `round trip preserves payloads at fragment boundaries`() = runBlocking {
 		val twoFrameCapacity = FIRST_FRAGMENT_PAYLOAD_CAPACITY + FRAGMENT_PAYLOAD_CAPACITY
+		assertRoundTrip(FIRST_FRAGMENT_PAYLOAD_CAPACITY - 1, frameCount = 1)
 		assertRoundTrip(FIRST_FRAGMENT_PAYLOAD_CAPACITY, frameCount = 1)
 		assertRoundTrip(twoFrameCapacity - 1, frameCount = 2)
 		assertRoundTrip(twoFrameCapacity, frameCount = 2)
 		assertRoundTrip(twoFrameCapacity + 1, frameCount = 3)
+	}
+
+	@Test
+	fun `AES-GCM round trips both compression modes and crosses wire frame boundaries`() = runBlocking {
+		val cipher = LapisEncryption.aesGcm(ByteArray(16))
+		val encryptionOverhead = 28 // 12-byte nonce plus 16-byte authentication tag.
+		for (boundary in listOf(FIRST_FRAGMENT_PAYLOAD_CAPACITY, FIRST_FRAGMENT_PAYLOAD_CAPACITY + FRAGMENT_PAYLOAD_CAPACITY)) {
+			val framesAtBoundary = if (boundary == FIRST_FRAGMENT_PAYLOAD_CAPACITY) 1 else 2
+			for (delta in -1..1) {
+				val payload = ByteArray(boundary - encryptionOverhead + delta) { it.toByte() }
+				assertRoundTrip(payload, frameCount = framesAtBoundary + if (delta > 0) 1 else 0, compressed = false, cipher = cipher)
+			}
+		}
+		assertRoundTrip(ByteArray(0), frameCount = 1, compressed = false, cipher = cipher)
+		assertRoundTrip(ByteArray(1_024) { 42 }, frameCount = 1, compressed = true, cipher = cipher)
+	}
+
+	@Test
+	fun `existing request and completion wire bytes remain compatible`() = runBlocking {
+		val requestType = CompleteBluetoothPacket.Type.Request
+		val requestBytes = "0000002a00075365727669636500046563686f000000010001780000000201020000000103".hexToByteArray()
+		val request = LapisRpcPacket.Request(
+			requestId = 42,
+			serviceName = "Service",
+			methodName = "echo",
+			rawArguments = mapOf("x" to byteArrayOf(1, 2)),
+			rawMetadata = byteArrayOf(3),
+		)
+		val knownRequest = LapisPacketSerializer.deserialize(requestType, requestBytes.inputStream()) as LapisRpcPacket.Request
+		assertThat(knownRequest.requestId).isEqualTo(request.requestId)
+		assertThat(knownRequest.serviceName).isEqualTo(request.serviceName)
+		assertThat(knownRequest.methodName).isEqualTo(request.methodName)
+		assertThat(knownRequest.rawArguments.keys).containsExactly("x")
+		assertThat(knownRequest.rawArguments.getValue("x")).isEqualTo(byteArrayOf(1, 2))
+		assertThat(knownRequest.rawMetadata).isEqualTo(request.rawMetadata)
+		assertThat(ByteArrayOutputStream().also { LapisPacketSerializer.serialize(it, request) }.toByteArray()).isEqualTo(requestBytes)
+
+		val completionType = CompleteBluetoothPacket.Type.Completion
+		val completionBytes = "0000002a".hexToByteArray()
+		val completion = LapisRpcPacket.Completion(requestId = 42)
+		assertThat(LapisPacketSerializer.deserialize(completionType, completionBytes.inputStream())).isEqualTo(completion)
+		assertThat(ByteArrayOutputStream().also { LapisPacketSerializer.serialize(it, completion) }.toByteArray()).isEqualTo(completionBytes)
+
+		val requestHeader = "00000000 01 00000000 00 00 00000025 00000025".replace(" ", "").hexToByteArray()
+		val completionHeader = "00000000 05 00000000 00 00 00000004 00000004".replace(" ", "").hexToByteArray()
+		assertRoundTrip(
+			requestBytes, frameCount = 1, compressed = false, type = requestType,
+			expectedWireBytes = (requestHeader + requestBytes).copyOf(256),
+		)
+		assertRoundTrip(
+			completionBytes, frameCount = 1, compressed = false, type = completionType,
+			expectedWireBytes = (completionHeader + completionBytes).copyOf(256),
+		)
 	}
 
 	@Test
@@ -169,10 +225,11 @@ class LapisPacketProcessorTest {
 		frameCount: Int,
 		compressed: Boolean,
 		cipher: LapisEncryption? = null,
+		type: CompleteBluetoothPacket.Type = CompleteBluetoothPacket.Type.Response,
+		expectedWireBytes: ByteArray? = null,
 	) = withTimeout(5_000) {
 		val sender = DefaultLapisPacketProcessor(LapisLogger.Silent).apply { encryption = cipher }
 		val receiver = DefaultLapisPacketProcessor(LapisLogger.Silent).apply { encryption = cipher }
-		val type = CompleteBluetoothPacket.Type.Response
 		val written = CompletableDeferred<ByteArray>()
 		val output = object : ByteArrayOutputStream() {
 			override fun write(bytes: ByteArray, offset: Int, length: Int) {
@@ -190,6 +247,8 @@ class LapisPacketProcessorTest {
 					sender.sendPacketData(type.byteValue, payload, emptyList())
 					val wireBytes = written.await()
 					assertThat(wireBytes[9].toInt()).isEqualTo(if (compressed) 1 else 0)
+					assertThat(wireBytes[10].toInt()).isEqualTo(if (cipher != null) 1 else 0)
+					expectedWireBytes?.let { assertThat(wireBytes).isEqualTo(it) }
 					receiver.receiveData(wireBytes.inputStream())
 					val packet = receiver.remoteCompletePackets.receive()
 					assertThat(packet.type).isEqualTo(type)
