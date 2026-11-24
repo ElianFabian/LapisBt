@@ -35,6 +35,56 @@ import kotlin.time.Duration.Companion.ZERO
 class RfcommCancellationTest {
 
 	@Test
+	fun `connect permission revoked during the socket call returns missing permission`() = runTest {
+		val closed = CompletableDeferred<Unit>()
+		val fixture = Fixture { remote ->
+			object : LapisBluetoothSocket by RetrySocket(remote, fail = false, closed = closed) {
+				override fun connect() {
+					throw SecurityException("BLUETOOTH_CONNECT was revoked")
+				}
+			}
+		}
+		try {
+			assertThat(fixture.lapisBt.connectToDevice(fixture.peer.address, fixture.uuid))
+				.isEqualTo(LapisBt.ConnectionResult.MissingPermission)
+			assertThat(closed.isCompleted).isTrue()
+			assertThat(fixture.lapisBt.connectedDevices.value).isEmpty()
+			assertThat(fixture.lapisBt.cancelConnectionAttempt(fixture.peer.address)).isFalse()
+		}
+		finally {
+			fixture.close()
+		}
+	}
+
+	@Test
+	fun `connect permission revoked during listen leaves no active service`() = runTest {
+		val fixture = Fixture(denyListen = true)
+		try {
+			assertThat(fixture.lapisBt.startBluetoothServer("Test", fixture.uuid))
+				.isEqualTo(LapisBt.ConnectionResult.MissingPermission)
+			assertThat(fixture.lapisBt.activeBluetoothServersUuids.value).isEmpty()
+			assertThat(fixture.lapisBt.stopBluetoothServer(fixture.uuid)).isFalse()
+		}
+		finally {
+			fixture.close()
+		}
+	}
+
+	@Test
+	fun `connect permission revoked during accept closes the listener`() = runTest {
+		val fixture = Fixture(denyAccept = true)
+		try {
+			assertThat(fixture.lapisBt.startBluetoothServer("Test", fixture.uuid))
+				.isEqualTo(LapisBt.ConnectionResult.MissingPermission)
+			assertThat(fixture.accept.awaitClose()).isTrue()
+			assertThat(fixture.lapisBt.activeBluetoothServersUuids.value).isEmpty()
+		}
+		finally {
+			fixture.close()
+		}
+	}
+
+	@Test
 	fun `a retry closes the first socket and connects with a fresh one`() = runTest(timeout = 8.seconds) {
 		val sockets = mutableListOf<RetrySocket>()
 		val fixture = Fixture { remote ->
@@ -147,7 +197,11 @@ class RfcommCancellationTest {
 		}
 	}
 
-	private class Fixture(socketFactory: ((LapisBluetoothDevice) -> LapisBluetoothSocket)? = null) {
+	private class Fixture(
+		denyListen: Boolean = false,
+		denyAccept: Boolean = false,
+		socketFactory: ((LapisBluetoothDevice) -> LapisBluetoothSocket)? = null,
+	) {
 		init { Dispatchers.setMain(UnconfinedTestDispatcher()) }
 
 		val uuid: UUID = UUID.randomUUID()
@@ -170,7 +224,10 @@ class RfcommCancellationTest {
 			override fun close() = connect.close()
 		}
 		private val listener = object : LapisBluetoothServerSocket {
-			override fun accept(): LapisBluetoothSocket = accept.block()
+			override fun accept(): LapisBluetoothSocket {
+				if (denyAccept) throw SecurityException("BLUETOOTH_CONNECT was revoked")
+				return accept.block()
+			}
 			override fun close() = accept.close()
 		}
 		private val adapter = object : LapisBluetoothAdapter by baseAdapter {
@@ -178,7 +235,10 @@ class RfcommCancellationTest {
 				override fun createRfcommSocketToServiceRecord(uuid: UUID) = socketFactory?.invoke(remote) ?: socket
 			}
 
-			override fun listenUsingRfcommWithServiceRecord(name: String, uuid: UUID) = listener
+			override fun listenUsingRfcommWithServiceRecord(name: String, uuid: UUID): LapisBluetoothServerSocket {
+				if (denyListen) throw SecurityException("BLUETOOTH_CONNECT was revoked")
+				return listener
+			}
 		}
 		val lapisBt = LapisBtImpl(adapter, helper, events, logger)
 

@@ -345,18 +345,12 @@ internal class LapisBtImpl(
 			"stopBluetoothServer($serviceUuid): Stopping..."
 		}
 
-		if (serviceUuid !in _bluetoothServerSocketByServiceUuid) {
-			logger.warning(TAG) {
-				"Attempted to stop a Bluetooth server that was not registered or already stopped (UUID: $serviceUuid)."
-			}
-			return false
+		val serverSocket = synchronized(_bluetoothServerSocketByServiceUuid) {
+			val socket = _bluetoothServerSocketByServiceUuid.remove(serviceUuid) ?: return false
+			_activeBluetoothServersUuids.update { it - serviceUuid }
+			socket
 		}
-
-		val serverSocket = _bluetoothServerSocketByServiceUuid[serviceUuid] ?: return false
-		_activeBluetoothServersUuids.update { activeBluetoothServersUuids ->
-			activeBluetoothServersUuids.filter { uuid -> uuid != serviceUuid }
-		}
-		serverSocket.close()
+		closeSocket { serverSocket.close() }
 
 		return true
 	}
@@ -1277,68 +1271,51 @@ internal class LapisBtImpl(
 			return LapisBt.ConnectionResult.BluetoothDisabled
 		}
 
-		_bluetoothServerSocketByServiceUuid[serviceUuid]?.also { serverSocket ->
-			serverSocket.close()
+		val serverSocket = try {
+			synchronized(_bluetoothServerSocketByServiceUuid) {
+				_bluetoothServerSocketByServiceUuid.remove(serviceUuid)?.let { previous ->
+					_activeBluetoothServersUuids.update { it - serviceUuid }
+					closeSocket { previous.close() }
+				}
+				val socket = if (insecure) {
+					lapisAdapter.listenUsingInsecureRfcommWithServiceRecord(serviceName, serviceUuid)
+				}
+				else lapisAdapter.listenUsingRfcommWithServiceRecord(serviceName, serviceUuid)
+				_bluetoothServerSocketByServiceUuid[serviceUuid] = socket
+				_activeBluetoothServersUuids.update { it + serviceUuid }
+				socket
+			}
 		}
-		_bluetoothServerSocketByServiceUuid.remove(serviceUuid)
-
-		_activeBluetoothServersUuids.update {
-			(it + serviceUuid).distinct()
+		catch (e: SecurityException) {
+			logger.error(TAG, e) { "Permission denied while opening RFCOMM service $serviceUuid" }
+			return LapisBt.ConnectionResult.MissingPermission
 		}
-
-		val serverSocket = if (insecure) {
-			lapisAdapter.listenUsingInsecureRfcommWithServiceRecord(
-				serviceName,
-				serviceUuid,
-			)
+		catch (e: IOException) {
+			logger.error(TAG, e) { "Failed to open RFCOMM service $serviceUuid" }
+			return connectionFailure()
 		}
-		else {
-			lapisAdapter.listenUsingRfcommWithServiceRecord(
-				serviceName,
-				serviceUuid,
-			)
-		}
-
-		_bluetoothServerSocketByServiceUuid[serviceUuid] = serverSocket
 
 		val clientSocket = try {
 			serverSocket.tryAccept()
 		}
+		catch (e: SecurityException) {
+			logger.error(TAG, e) { "Permission denied while accepting an RFCOMM connection for $serviceUuid" }
+			return LapisBt.ConnectionResult.MissingPermission
+		}
 		finally {
-			if (_bluetoothServerSocketByServiceUuid.remove(serviceUuid, serverSocket)) {
-				_activeBluetoothServersUuids.update { it - serviceUuid }
+			synchronized(_bluetoothServerSocketByServiceUuid) {
+				if (_bluetoothServerSocketByServiceUuid.remove(serviceUuid, serverSocket)) {
+					_activeBluetoothServersUuids.update { it - serviceUuid }
+				}
 			}
 			closeSocket { serverSocket.close() }
 		}
 
 		if (clientSocket == null) {
-			return LapisBt.ConnectionResult.CouldNotConnect
+			return connectionFailure()
 		}
 
-		val connectedAndroidDevice = clientSocket.remoteDevice
-		_clientSocketByAddress[BluetoothDevice.Address(connectedAndroidDevice.address)] = clientSocket
-
-		val connectedDevice = connectedAndroidDevice.toModel(
-			connectionState = BluetoothDevice.ConnectionState.Connected,
-		)
-
-		updateDevices()
-
-		_connectedDevices.update { devices ->
-			if (devices.none { it.address == connectedDevice.address }) {
-				devices + connectedDevice
-			}
-			else devices
-		}
-
-		_events.emit(
-			LapisBt.Event.OnDeviceConnected(
-				device = connectedDevice,
-				connectedLocally = false,
-			)
-		)
-
-		return LapisBt.ConnectionResult.ConnectionEstablished(connectedDevice)
+		return finishConnection(clientSocket, connectedLocally = false)
 	}
 
 	private suspend fun connectToDeviceInternal(
@@ -1363,7 +1340,17 @@ internal class LapisBtImpl(
 				updateDeviceInAllLists(deviceAddress) { device ->
 					device.copy(connectionState = BluetoothDevice.ConnectionState.Connecting)
 				}
-				connectWithRetries(deviceAddress, serviceUuid, insecure, maxRetries, retryDelay)
+				try {
+					connectWithRetries(deviceAddress, serviceUuid, insecure, maxRetries, retryDelay)
+				}
+				catch (e: SecurityException) {
+					logger.error(TAG, e) { "Permission denied during RFCOMM connection to $deviceAddress" }
+					LapisBt.ConnectionResult.MissingPermission
+				}
+				catch (e: IOException) {
+					logger.error(TAG, e) { "Failed to create RFCOMM socket for $deviceAddress" }
+					connectionFailure()
+				}
 			}
 			if (_clientSocketByAddress.containsKey(deviceAddress) ||
 				_connectionAttemptByAddress.putIfAbsent(deviceAddress, attempt) != null
@@ -1407,20 +1394,14 @@ internal class LapisBtImpl(
 				androidDevice.createInsecureRfcommSocketToServiceRecord(serviceUuid)
 			}
 			else androidDevice.createRfcommSocketToServiceRecord(serviceUuid)
-			var registered = false
+			var handedOff = false
 			try {
 				awaitSocketOperation(close = { socket.close() }, operation = { socket.connect() })
 				currentCoroutineContext().ensureActive()
 
-				val device = socket.remoteDevice.toModel(connectionState = BluetoothDevice.ConnectionState.Connected)
-				if (_clientSocketByAddress.putIfAbsent(deviceAddress, socket) != null) {
-					return LapisBt.ConnectionResult.CouldNotConnect
-				}
-				registered = true
-				updateDevices()
-				_connectedDevices.update { devices -> devices.filterNot { it.address == deviceAddress } + device }
-				_events.tryEmit(LapisBt.Event.OnDeviceConnected(device = device, connectedLocally = true))
-				return LapisBt.ConnectionResult.ConnectionEstablished(device)
+				// finishConnection owns the socket from this point and closes it if registration fails.
+				handedOff = true
+				return finishConnection(socket, connectedLocally = true)
 			}
 			catch (e: IOException) {
 				logger.error(TAG, e) { "RFCOMM connection attempt ${attempt + 1} failed for $deviceAddress" }
@@ -1429,12 +1410,44 @@ internal class LapisBtImpl(
 				}
 			}
 			finally {
-				if (!registered) closeSocket { socket.close() }
+				if (!handedOff) closeSocket { socket.close() }
 			}
 		}
-		return LapisBt.ConnectionResult.CouldNotConnect
+		return connectionFailure()
 	}
 
+	private fun finishConnection(socket: LapisBluetoothSocket, connectedLocally: Boolean): LapisBt.ConnectionResult {
+		var registered = false
+		try {
+			if (!androidHelper.isBluetoothConnectGranted()) return LapisBt.ConnectionResult.MissingPermission
+			val device = socket.remoteDevice.toModel(connectionState = BluetoothDevice.ConnectionState.Connected)
+			if (_clientSocketByAddress.putIfAbsent(device.address, socket) != null) {
+				return LapisBt.ConnectionResult.CouldNotConnect
+			}
+			registered = true
+			try {
+				updateDevices()
+			}
+			catch (e: SecurityException) {
+				logger.debug(TAG) { "Permission revoked while refreshing bonded devices: ${e.message}" }
+			}
+			_connectedDevices.update { devices -> devices.filterNot { it.address == device.address } + device }
+			updateDeviceInAllLists(device.address) { device }
+			_events.tryEmit(LapisBt.Event.OnDeviceConnected(device = device, connectedLocally = connectedLocally))
+			return LapisBt.ConnectionResult.ConnectionEstablished(device)
+		}
+		catch (e: SecurityException) {
+			logger.error(TAG, e) { "Permission denied while reading connected device information" }
+			return LapisBt.ConnectionResult.MissingPermission
+		}
+		finally {
+			if (!registered) closeSocket { socket.close() }
+		}
+	}
+
+	private fun connectionFailure(): LapisBt.ConnectionResult =
+		if (androidHelper.isBluetoothConnectGranted()) LapisBt.ConnectionResult.CouldNotConnect
+		else LapisBt.ConnectionResult.MissingPermission
 
 	private suspend fun LapisBluetoothServerSocket.tryAccept(): LapisBluetoothSocket? {
 		return try {
