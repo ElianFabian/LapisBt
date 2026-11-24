@@ -228,7 +228,7 @@ Run the unit suites with `./gradlew :lapisbt:testDebugUnitTest :lapisbt-rpc:test
 On Windows, connect two physical Android phones to ADB and set `PowerAdbPath` to your local PowerAdb module. Use test phones that can be unpaired and reconnected during the run.
 
 - [Core harness](lapisbt-testing/LapisTests.tests.ps1) checks scanning, connection and byte transfer. With an Android 13 or newer client, it also turns that phone's Bluetooth off during a read, turns it back on, and verifies byte transfer after reconnecting.
-- [RPC harness](lapisbt-rpc-testing/RpcTesting.ps1) checks unary calls, streams in both directions, and a new call after reconnecting.
+- [RPC harness](lapisbt-rpc-testing/RpcTesting.ps1) checks unary calls, flow parameters and return values, and a new call after reconnecting. Run `./lapisbt-rpc-testing/RpcTesting.ps1 -AutomaticEncryption` to verify that both phones complete a fresh handshake on reconnect without reapplying the policy.
 
 ## License
 

@@ -159,28 +159,33 @@ Test "activeBluetoothServersUuids should be empty after calling stopServer" {
     Assert-That $serverUuids -IsEmpty
 }
 
+$waitForPeerState = {
+    param([bool] $Connected)
+    $description = if ($Connected) { 'both phones to connect over RFCOMM' } else { 'both phones to release the RFCOMM connection' }
+    Wait-LapisCondition -Description $description -Check {
+        $clientPeers = Get-LapisConnectedDevices -SerialNumber $clientDevice.SerialNumber
+        $serverPeers = Get-LapisConnectedDevices -SerialNumber $serverDevice.SerialNumber
+        if ($Connected) {
+            $clientPeers = $clientPeers | Where-Object { $_.connectionState -eq 'Connected' }
+            $serverPeers = $serverPeers | Where-Object { $_.connectionState -eq 'Connected' }
+        }
+        (($clientPeers.Address -contains $serverDevice.Address) -eq $Connected) -and
+        (($serverPeers.Address -contains $clientDevice.Address) -eq $Connected)
+    }
+}
+
+$connectWithoutPairing = {
+    param([string] $ServiceUuid)
+    Start-LapisServerWithoutPairing -SerialNumber $serverDevice.SerialNumber -Uuid $ServiceUuid
+    Wait-LapisCondition -Description 'the RFCOMM listener' -Check {
+        (Get-LapisActiveBluetoothServersUuids -SerialNumber $serverDevice.SerialNumber) -contains $ServiceUuid
+    }
+    Connect-LapisDeviceWithoutPairing -SerialNumber $clientDevice.SerialNumber -Address $serverDevice.Address -Uuid $ServiceUuid
+    & $waitForPeerState $true
+}
+
 Test "startServerWithoutPairing and connectToDeviceWithoutPairing should work" {
-    $uuid = (New-Guid).Guid
-
-    Clear-AdbLogcat -SerialNumber $clientDevice.SerialNumber -Force
-
-    Start-LapisServerWithoutPairing -SerialNumber $serverDevice.SerialNumber -Uuid $uuid
-    Connect-LapisDeviceWithoutPairing -SerialNumber $clientDevice.SerialNumber -Address $serverDevice.Address -Uuid $uuid
-
-    Get-AdbLogcat -SerialNumber $clientDevice.SerialNumber -FilteredTag 'MainTestingActivity' `
-        -Pattern 'END connectTo-deviceWithoutPairing:' -StopAtMatchCount 1 > $null
-
-    $clientScannedDevices = Get-LapisConnectedDevices -SerialNumber $clientDevice.SerialNumber
-    $serverScannedDevices = Get-LapisConnectedDevices -SerialNumber $serverDevice.SerialNumber
-
-    $clientConnectedDevices = $clientScannedDevices | Where-Object { $_.connectionState -eq 'Connected' }
-    $serverConnectedDevices = $serverScannedDevices | Where-Object { $_.connectionState -eq 'Connected' }
-
-    Assert-That $clientConnectedDevices -HasCount 1
-    Assert-That $clientConnectedDevices[0].Address -IsEqualTo $serverDevice.Address
-
-    Assert-That $serverConnectedDevices -HasCount 1
-    Assert-That $serverConnectedDevices[0].Address -IsEqualTo $clientDevice.Address
+    & $connectWithoutPairing (New-Guid).Guid
 }
 
 Test "both devices can send and receive mirrored data" {
@@ -207,16 +212,8 @@ Test "both devices can send and receive mirrored data" {
 }
 
 Test "disconnecting a device should make it disappear from connectedDevices" {
-    Clear-AdbLogcat -SerialNumber $clientDevice.SerialNumber
-    Clear-AdbLogcat -SerialNumber $serverDevice.SerialNumber
-
     Disconnect-LapisDevice -SerialNumber $clientDevice.SerialNumber -Address $serverDevice.Address
-
-    Get-AdbLogcat -SerialNumber $clientDevice.SerialNumber -FilteredTag 'MainTestingActivity' `
-        -Pattern 'event: OnDeviceDisconnected' -StopAtMatchCount 1 > $null
-
-    Get-AdbLogcat -SerialNumber $serverDevice.SerialNumber -FilteredTag 'MainTestingActivity' `
-        -Pattern 'event: OnDeviceDisconnected' -StopAtMatchCount 1 > $null
+    & $waitForPeerState $false
 
     $clientConnectedDevices = Get-LapisConnectedDevices -SerialNumber $clientDevice.SerialNumber | Select-Object -ExpandProperty Address
     $serverConnectedDevices = Get-LapisConnectedDevices -SerialNumber $serverDevice.SerialNumber | Select-Object -ExpandProperty Address
@@ -231,20 +228,6 @@ if ($clientDevice.ApiLevel -ge 33)
 {
     Test "turning Bluetooth off closes a blocked read and allows reconnecting" {
         $uuid = (New-Guid).Guid
-        $connect = {
-            Start-LapisServerWithoutPairing -SerialNumber $serverDevice.SerialNumber -Uuid $uuid
-            Wait-LapisCondition -Description 'the RFCOMM listener' -Check {
-                (Get-LapisActiveBluetoothServersUuids -SerialNumber $serverDevice.SerialNumber) -contains $uuid
-            }
-            Connect-LapisDeviceWithoutPairing -SerialNumber $clientDevice.SerialNumber -Address $serverDevice.Address -Uuid $uuid
-            Wait-LapisCondition -Description 'an RFCOMM connection on both phones' -Check {
-                $clientPeers = Get-LapisConnectedDevices -SerialNumber $clientDevice.SerialNumber |
-                    Where-Object { $_.connectionState -eq 'Connected' }
-                $serverPeers = Get-LapisConnectedDevices -SerialNumber $serverDevice.SerialNumber |
-                    Where-Object { $_.connectionState -eq 'Connected' }
-                ($clientPeers.Address -contains $serverDevice.Address) -and ($serverPeers.Address -contains $clientDevice.Address)
-            }
-        }
         $startRead = {
             param([string] $OperationId)
             Invoke-LapisAction -SerialNumber $clientDevice.SerialNumber -Action 'read-byte' -Extras {
@@ -259,7 +242,7 @@ if ($clientDevice.ApiLevel -ge 33)
                     -ExitAfterDump -Pattern $Message | Select-String -SimpleMatch $Message)
             }
         }
-        & $connect
+        & $connectWithoutPairing $uuid
         $operationId = (New-Guid).Guid
         & $startRead $operationId
         & $waitForReadLog "Read $operationId started"
@@ -267,11 +250,7 @@ if ($clientDevice.ApiLevel -ge 33)
         {
             Disable-AdbBluetooth -SerialNumber $clientDevice.SerialNumber
             & $waitForReadLog "Read $operationId finished: closed"
-            Wait-LapisCondition -Description 'both phones to release the old connection' -Check {
-                $clientPeers = Get-LapisConnectedDevices -SerialNumber $clientDevice.SerialNumber
-                $serverPeers = Get-LapisConnectedDevices -SerialNumber $serverDevice.SerialNumber
-                ($clientPeers.Address -notcontains $serverDevice.Address) -and ($serverPeers.Address -notcontains $clientDevice.Address)
-            }
+            & $waitForPeerState $false
         }
         finally
         {
@@ -280,7 +259,7 @@ if ($clientDevice.ApiLevel -ge 33)
                 (Get-LapisBluetoothState -SerialNumber $clientDevice.SerialNumber) -eq 'ON'
             }
         }
-        & $connect
+        & $connectWithoutPairing $uuid
         $operationId = (New-Guid).Guid
         & $startRead $operationId
         & $waitForReadLog "Read $operationId started"
@@ -293,5 +272,3 @@ else
 {
     Write-Host "The automatic radio-off test requires an Android 13 or newer client." -ForegroundColor Yellow
 }
-
-Read-Host "Press enter to exit..."

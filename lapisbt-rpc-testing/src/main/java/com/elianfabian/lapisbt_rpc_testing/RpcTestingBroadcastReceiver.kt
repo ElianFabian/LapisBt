@@ -29,6 +29,9 @@ class RpcTestingBroadcastReceiver : BroadcastReceiver() {
 			"get-last-rpc-result" -> {
 				MainRpcTestingActivity.lastRpcResult.value ?: "null"
 			}
+			"get-handshake-count" -> rpcTestingApp.handshakeCount.get().toString()
+			"get-last-connect-result" -> MainRpcTestingActivity.lastConnectResult.value ?: "pending"
+			"get-last-listen-result" -> MainRpcTestingActivity.lastListenResult.value ?: "pending"
 			else -> "Unsupported action: $action"
 		}
 

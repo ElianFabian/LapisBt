@@ -73,11 +73,9 @@ function Ensure-BluetoothOn
 
         Write-Host "Waiting until you turn on bluetooth for device: $Device" -ForegroundColor Yellow
 
-        do
-        {
-            $state = Get-AdbBluetoothState -SerialNumber $Device.SerialNumber
+        Wait-LapisCondition -Description "Bluetooth to turn on for $($Device.Name)" -TimeoutSeconds 45 -Check {
+            (Get-AdbBluetoothState -SerialNumber $Device.SerialNumber) -eq 'ON'
         }
-        while ($state -ne 'ON')
     }
 }
 
@@ -98,7 +96,7 @@ function Test
     param ([string] $Name, [scriptblock] $Block)
 
     Write-Host "START TEST: $Name" -ForegroundColor Cyan
-    $Block.Invoke()
+    & $Block
     Write-Host "END TEST" -ForegroundColor Cyan
 
     Write-Host
@@ -110,9 +108,7 @@ function Fail-Assertion
 {
     param([string] $Message)
 
-    Write-Host "❌ ASSERTION FAILED:`n$Message" -ForegroundColor Red
-    Read-Host "Press enter to exit"
-    exit 1
+    throw "Assertion failed.`n$Message"
 }
 
 function Assert-That

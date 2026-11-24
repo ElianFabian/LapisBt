@@ -10,6 +10,7 @@ import androidx.lifecycle.lifecycleScope
 import com.elianfabian.lapisbt.LapisBt
 import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.lapisbt_rpc.LapisBtRpc
+import com.elianfabian.lapisbt_rpc.LapisEncryption
 import com.elianfabian.lapisbt_rpc.getOrCreateBluetoothClientService
 import com.elianfabian.lapisbt_rpc.registerBluetoothServerService
 import com.elianfabian.lapisbt_rpc.unregisterBluetoothServerService
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import java.util.UUID
 import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Duration.Companion.seconds
 
 class MainRpcTestingActivity : AppCompatActivity(), LapisBtRpc.Registered {
 
@@ -27,6 +29,8 @@ class MainRpcTestingActivity : AppCompatActivity(), LapisBtRpc.Registered {
 	companion object {
 		const val TAG = "MainRpcTestingActivity"
 		val lastRpcResult = MutableStateFlow<String?>(null)
+		val lastConnectResult = MutableStateFlow<String?>(null)
+		val lastListenResult = MutableStateFlow<String?>(null)
 	}
 
 	override fun onCreate(savedInstanceState: Bundle?) {
@@ -78,18 +82,27 @@ class MainRpcTestingActivity : AppCompatActivity(), LapisBtRpc.Registered {
 		val action = intent.action ?: return
 		val address = intent.getStringExtra("address")?.let { BluetoothDevice.Address(it) }
 		val uuid = intent.getStringExtra("uuid")?.let { UUID.fromString(it) }
+		if ((action == "start-server" || action == "connect-device") &&
+			address != null && intent.getBooleanExtra("configureAutomaticEncryption", false)) {
+			lapisBtRpc.setEncryption(address, LapisEncryption.automatic())
+		}
 
 		when (action) {
 			"start-server" -> {
-				uuid?.let { lapisBt.startBluetoothServerWithoutPairing("RpcTest", it) }
+				if (uuid != null) {
+					lastListenResult.value = null
+					val result = lapisBt.startBluetoothServerWithoutPairing("RpcTest", uuid)
+					lastListenResult.value = result::class.simpleName
+				}
 			}
 			"stop-server" -> {
 				uuid?.let { lapisBt.stopBluetoothServer(it) }
 			}
 			"connect-device" -> {
-				// TODO: add a retry mechanism since sometimes connecting may fail
 				if (address != null && uuid != null) {
-					lapisBt.connectToDeviceWithoutPairing(address, uuid)
+					lastConnectResult.value = null
+					val result = lapisBt.connectToDeviceWithoutPairing(address, uuid, maxRetries = 6, retryDelay = 1.seconds)
+					lastConnectResult.value = result::class.simpleName
 				}
 			}
 			"disconnect-device" -> {
