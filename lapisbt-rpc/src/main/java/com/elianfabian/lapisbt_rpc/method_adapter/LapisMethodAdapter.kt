@@ -20,8 +20,6 @@ internal interface LapisMethodAdapter {
 
 	suspend fun onReceiveRequest(request: LapisRequest, server: LapisServerService)
 
-	fun onCancel(requestId: Int)
-
 	/**
 	 * Can be called more than once
 	 */

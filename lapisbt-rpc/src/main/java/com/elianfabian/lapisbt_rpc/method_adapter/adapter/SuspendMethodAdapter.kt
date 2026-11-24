@@ -4,10 +4,6 @@ import com.elianfabian.lapisbt.logger.LapisLogger
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.debug
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.error
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.verbose
-import com.elianfabian.lapisbt.model.BluetoothDevice
-import com.elianfabian.lapisbt_rpc.LapisRequestInfoContext
-import com.elianfabian.lapisbt_rpc.exception.RemoteCancellationException
-import com.elianfabian.lapisbt_rpc.getLapisRequestInfo
 import com.elianfabian.lapisbt_rpc.method_adapter.BluetoothDeviceRpc
 import com.elianfabian.lapisbt_rpc.method_adapter.LapisMethodAdapter
 import com.elianfabian.lapisbt_rpc.method_adapter.LapisServerService
@@ -15,9 +11,7 @@ import com.elianfabian.lapisbt_rpc.model.LapisRequest
 import com.elianfabian.lapisbt_rpc.util.getSuspendReturnType
 import com.elianfabian.lapisbt_rpc.util.isSuspend
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
@@ -37,7 +31,6 @@ import kotlin.coroutines.startCoroutine
 import kotlin.reflect.KClass
 
 internal class SuspendMethodAdapter(
-	private val deviceAddress: BluetoothDevice.Address,
 	private val bluetoothDeviceRpc: BluetoothDeviceRpc,
 	private val logger: LapisLogger,
 ) : LapisMethodAdapter {
@@ -45,12 +38,10 @@ internal class SuspendMethodAdapter(
 	private val _scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
 	private val _pendingContinuationsByRequestId = ConcurrentHashMap<Int, Continuation<Any?>>()
-	private val _activeServerJobs = ConcurrentHashMap<Int, Job>()
 
 
 	override fun dispose(cause: CancellationException) {
 		_scope.cancel(cause)
-		_activeServerJobs.clear()
 		failPendingCalls(cause)
 	}
 
@@ -131,46 +122,36 @@ internal class SuspendMethodAdapter(
 	}
 
 	override suspend fun onReceiveRequest(request: LapisRequest, server: LapisServerService) {
-		val job = _scope.launch(LapisRequestInfoContext(getLapisRequestInfo()), start = CoroutineStart.LAZY) {
+		try {
+			val result = server.invokeSuspendMethod()
+
+			logger.debug(TAG) {
+				"Received request ${request.requestId} ($request). Result: $result"
+			}
+
+			bluetoothDeviceRpc.sendResult(
+				requestId = request.requestId,
+				result = result,
+			)
+
+			bluetoothDeviceRpc.sendEnd(requestId = request.requestId)
+		}
+		catch (e: Exception) {
+			val failure = if (e is InvocationTargetException) e.targetException else e
+			if (failure is CancellationException && !currentCoroutineContext().isActive) throw failure
+			logger.error(TAG, failure) {
+				"Error processing request ${request.requestId}: ${failure.message}"
+			}
 			try {
-				val result = server.invokeSuspendMethod()
-
-				logger.debug(TAG) {
-					"Received request ${request.requestId} ($request). Result: $result"
-				}
-
-				bluetoothDeviceRpc.sendResult(
-					requestId = request.requestId,
-					result = result,
-				)
-
-				bluetoothDeviceRpc.sendEnd(requestId = request.requestId)
+				bluetoothDeviceRpc.sendErrorMessage(request.requestId, failure.message ?: "Remote handler failed")
 			}
-			catch (e: Exception) {
-				val failure = if (e is InvocationTargetException) e.targetException else e
-				if (failure is CancellationException && !isActive) throw failure
-				logger.error(TAG, failure) {
-					"Error processing request ${request.requestId}: ${failure.message}"
-				}
-				try {
-					bluetoothDeviceRpc.sendErrorMessage(request.requestId, failure.message ?: "Remote handler failed")
-				}
-				catch (cancellation: CancellationException) {
-					throw cancellation
-				}
-				catch (sendFailure: Exception) {
-					logger.error(TAG, sendFailure) { "Failed to send error for request ${request.requestId}" }
-				}
+			catch (cancellation: CancellationException) {
+				throw cancellation
+			}
+			catch (sendFailure: Exception) {
+				logger.error(TAG, sendFailure) { "Failed to send error for request ${request.requestId}" }
 			}
 		}
-
-		_activeServerJobs[request.requestId] = job
-
-		job.invokeOnCompletion {
-			_activeServerJobs.remove(request.requestId, job)
-		}
-
-		job.join()
 	}
 
 	override fun onEnd(requestId: Int) {
@@ -178,14 +159,6 @@ internal class SuspendMethodAdapter(
 			"Request $requestId finished"
 		}
 		_pendingContinuationsByRequestId.remove(requestId)
-	}
-
-	override fun onCancel(requestId: Int) {
-		logger.debug(TAG) {
-			"Request $requestId was cancelled"
-		}
-		_activeServerJobs.remove(requestId)?.cancel(RemoteCancellationException("Remote cancellation from device with address '$deviceAddress'"))
-		//_pendingContinuationsByRequestId.remove(requestId)?.resumeWithException(RemoteCancellationException("Remote cancellation from device with address '$deviceAddress'"))
 	}
 
 	override fun onResult(requestId: Int, result: Any?) {
@@ -207,12 +180,6 @@ internal class SuspendMethodAdapter(
 			"onAllRequestsFailed resume with exception: $throwable | ${currentCoroutineContext()}"
 		}
 		failPendingCalls(throwable)
-
-		val jobs = _activeServerJobs.values.toList()
-		_activeServerJobs.clear()
-		jobs.forEach {
-			it.cancel(CancellationException("Internal error", throwable))
-		}
 	}
 
 	private fun failPendingCalls(throwable: Throwable) {

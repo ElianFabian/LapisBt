@@ -5,7 +5,6 @@ import com.elianfabian.lapisbt.LapisBt
 import com.elianfabian.lapisbt.logger.LapisLogger
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.debug
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.error
-import com.elianfabian.lapisbt.logger.LapisLogger.Companion.info
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.verbose
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.warning
 import com.elianfabian.lapisbt.model.BluetoothDevice
@@ -44,6 +43,7 @@ import com.elianfabian.lapisbt_rpc.util.invokeSuspend
 import com.elianfabian.lapisbt_rpc.util.isSuspend
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -96,6 +96,7 @@ internal class BluetoothDeviceRpc(
 
 	private val _pendingClientMethodByRequestId = ConcurrentHashMap<Int, Method>()
 	private val _pendingServerMethodByRequestId = ConcurrentHashMap<Int, Method>()
+	private val _serverJobsByRequestId = ConcurrentHashMap<Int, Job>()
 
 	private val _pendingFlowParameterChannelsById = ConcurrentHashMap<Int, SendChannel<Any?>>()
 	private val _pendingFlowParameterById = ConcurrentHashMap<Int, Flow<Any?>>()
@@ -116,12 +117,10 @@ internal class BluetoothDeviceRpc(
 
 	private val _returnTypeAdapters = listOf(
 		SuspendMethodAdapter(
-			deviceAddress = deviceAddress,
 			bluetoothDeviceRpc = this,
 			logger = logger,
 		),
 		FlowMethodAdapter(
-			deviceAddress = deviceAddress,
 			bluetoothDeviceRpc = this,
 			logger = logger,
 		)
@@ -216,6 +215,7 @@ internal class BluetoothDeviceRpc(
 
 	private suspend fun internalAllRequestsFailed(throwable: Throwable) {
 		synchronized(_handshakeLock) { _handshake?.ready?.completeExceptionally(throwable) }
+		_serverJobsByRequestId.values.forEach { it.cancel(CancellationException("RPC packet processing failed", throwable)) }
 		_returnTypeAdapters.forEach { it.onAllRequestsFailed(throwable) }
 	}
 
@@ -224,16 +224,7 @@ internal class BluetoothDeviceRpc(
 			"processPacket($deviceAddress): $packet"
 		}
 		when (packet) {
-			is LapisRpcPacket.Request -> _scope.launch {
-				try {
-					processRequest(packet)
-				}
-				catch (e: IOException) {
-					_pendingServerMethodByRequestId.remove(packet.requestId)
-					logger.error(TAG, e) { "Invalid data for RPC request ${packet.requestId}" }
-					sendErrorMessage(packet.requestId, "Invalid RPC request data")
-				}
-			}
+			is LapisRpcPacket.Request -> launchServerRequest(packet)
 			is LapisRpcPacket.Response -> processResponse(packet)
 			is LapisRpcPacket.ErrorResponse -> processErrorResponse(packet)
 			is LapisRpcPacket.Cancellation -> processCancellation(packet)
@@ -245,6 +236,27 @@ internal class BluetoothDeviceRpc(
 			is LapisRpcPacket.FlowParameter.Completion -> processFlowParameterCompletion(packet)
 			is LapisRpcPacket.FlowParameter.Error -> processFlowParameterError(packet)
 		}
+	}
+
+	private fun launchServerRequest(packet: LapisRpcPacket.Request) {
+		val job = _scope.launch(start = CoroutineStart.LAZY) {
+			try {
+				processRequest(packet)
+			}
+			catch (e: IOException) {
+				logger.error(TAG, e) { "Invalid data for RPC request ${packet.requestId}" }
+				sendErrorMessage(packet.requestId, "Invalid RPC request data")
+			}
+		}
+		if (_serverJobsByRequestId.putIfAbsent(packet.requestId, job) != null) {
+			job.cancel()
+			return
+		}
+		job.invokeOnCompletion {
+			_pendingServerMethodByRequestId.remove(packet.requestId)
+			_serverJobsByRequestId.remove(packet.requestId, job)
+		}
+		job.start()
 	}
 
 	fun functionCall(
@@ -788,9 +800,6 @@ internal class BluetoothDeviceRpc(
 			logger.debug(TAG) {
 				"$deviceAddress: Finished processing RPC request ${request.requestId}"
 			}
-//			val method = _pendingServerMethodByRequestId.remove(request.requestId) ?: return
-//			val adapter = getMethodAdapter(method)
-//			adapter.onEnd(request.requestId)
 		}
 	}
 
@@ -847,21 +856,10 @@ internal class BluetoothDeviceRpc(
 	}
 
 	private suspend fun processCancellation(cancellation: LapisRpcPacket.Cancellation) {
-		val method = _pendingServerMethodByRequestId.remove(cancellation.requestId) ?: return run {
-			logger.info(TAG) {
-				"No pending method found for cancellation id: ${cancellation.requestId}"
-			}
-		}
-
-		logger.verbose(TAG) {
-			"process cancellation for request id ${cancellation.requestId}: $method"
-		}
-
-		val adapter = getMethodAdapter(method)
+		val job = _serverJobsByRequestId[cancellation.requestId] ?: return
 
 		interceptor.interceptIncomingCancellation(deviceAddress = deviceAddress, requestId = cancellation.requestId)
-
-		adapter.onCancel(requestId = cancellation.requestId)
+		job.cancel(RemoteCancellationException("Remote cancellation from device with address '$deviceAddress'"))
 	}
 
 	private suspend fun processMethodExecutionEnd(completion: LapisRpcPacket.Completion) {
@@ -971,9 +969,9 @@ internal class BluetoothDeviceRpc(
 	}
 
 	private fun processFlowParameterEmission(emission: LapisRpcPacket.FlowParameter.Emission) {
-		val channel = _pendingFlowParameterChannelsById[emission.flowId] ?: error("No pending flow found for emission with id: ${emission.flowId}")
+		val channel = _pendingFlowParameterChannelsById[emission.flowId] ?: return
 
-		val method = _pendingServerMethodByRequestId[emission.requestId] ?: error("No pending method found for argument flow emission with id: ${emission.flowId}")
+		val method = _pendingServerMethodByRequestId[emission.requestId] ?: return
 		logger.verbose(TAG) {
 			"Found pending method for argument flow emission with id ${emission.flowId}: ${method.name}, return type: ${method.returnType}, return type kotlin: ${method.returnType.kotlin}, generic return type: ${method.genericReturnType}"
 		}
@@ -1158,7 +1156,6 @@ internal class BluetoothDeviceRpc(
 
 		_returnTypeAdapters.forEach { it.dispose(cause) }
 		_pendingClientMethodByRequestId.clear()
-		_pendingServerMethodByRequestId.clear()
 		_pendingFlowParameterChannelsById.values.forEach { it.close(cause) }
 		_pendingFlowParameterChannelsById.clear()
 		_pendingFlowParameterById.clear()

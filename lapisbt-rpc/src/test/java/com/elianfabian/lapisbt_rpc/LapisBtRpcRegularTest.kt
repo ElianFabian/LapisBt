@@ -12,6 +12,7 @@ import com.elianfabian.lapisbt_rpc.annotation.LapisParam
 import com.elianfabian.lapisbt_rpc.annotation.LapisRpc
 import com.elianfabian.lapisbt_rpc.exception.DeviceNotConnectedException
 import com.elianfabian.lapisbt_rpc.exception.LapisRemoteException
+import com.elianfabian.lapisbt_rpc.model.LapisRequest
 import com.elianfabian.lapisbt_rpc.serializer.LapisSerializer
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CancellationException
@@ -21,6 +22,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
@@ -77,6 +79,7 @@ class LapisBtRpcRegularTest {
 		phoneMetadataProvider: LapisMetadataProvider<Any?>? = null,
 		peripheralMetadataProvider: LapisMetadataProvider<Any?>? = null,
 		phoneSerializationStrategy: LapisSerializationStrategy? = null,
+		peripheralInterceptor: LapisInterceptor? = null,
 	) {
 		phoneRpc = LapisBtRpc.newInstance(
 			phone.lapisBt,
@@ -84,7 +87,12 @@ class LapisBtRpcRegularTest {
 			serializationStrategy = phoneSerializationStrategy,
 			logger = LapisLogger.console(),
 		)
-		peripheralRpc = LapisBtRpc.newInstance(peripheral.lapisBt, metadataProvider = peripheralMetadataProvider, logger = LapisLogger.console())
+		peripheralRpc = LapisBtRpc.newInstance(
+			peripheral.lapisBt,
+			interceptor = peripheralInterceptor,
+			metadataProvider = peripheralMetadataProvider,
+			logger = LapisLogger.console(),
+		)
 
 		peripheralRpc.registerBluetoothServerService<RegularService>(phone.address, serviceImpl)
 
@@ -201,6 +209,34 @@ class LapisBtRpcRegularTest {
 		assertThat(streamCall.await()).isInstanceOf(CancellationException::class.java)
 		serviceImpl.holdCallFinished.await()
 		serviceImpl.holdStreamFinished.await()
+	}
+
+	@Test
+	fun `cancelling a call stops server work before the handler starts`() = runTest(timeout = 6.seconds) {
+		val intercepted = CompletableDeferred<Unit>()
+		val interceptionFinished = CompletableDeferred<Unit>()
+		setupConnection(peripheralInterceptor = object : LapisInterceptor {
+			override suspend fun interceptIncomingRequest(deviceAddress: BluetoothDevice.Address, request: LapisRequest) {
+				if (request.methodName == "holdCall") {
+					intercepted.complete(Unit)
+					try {
+						awaitCancellation()
+					}
+					finally {
+						interceptionFinished.complete(Unit)
+					}
+				}
+			}
+		})
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+		val call = launch { client.holdCall() }
+		intercepted.await()
+
+		call.cancelAndJoin()
+
+		interceptionFinished.await()
+		assertThat(serviceImpl.holdCallStarted.isCompleted).isFalse()
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
 	}
 
 	@Test
