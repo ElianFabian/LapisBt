@@ -1,10 +1,24 @@
 package com.elianfabian.lapisbt_rpc
 
+import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.MAX_PAYLOAD_BYTES
 import com.elianfabian.lapisbt_rpc.serializer.LapisSerializer
+import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.InputStream
 import java.io.OutputStream
+
+private fun DataInputStream.readValueLength(source: InputStream, elementBits: Int): Int {
+	val count = readInt()
+	val encodedBytes = (count.toLong() * elementBits + Byte.SIZE_BITS - 1) / Byte.SIZE_BITS
+	val decodedBytes = count.toLong() * maxOf(1, elementBits / Byte.SIZE_BITS)
+	if (count < 0 || decodedBytes > MAX_PAYLOAD_BYTES ||
+		(source is ByteArrayInputStream && encodedBytes > source.available())
+	) {
+		throw RpcPacketFormatException("Invalid RPC value length: $count")
+	}
+	return count
+}
 
 internal object UnitSerializer : LapisSerializer<Unit> {
 
@@ -40,6 +54,7 @@ internal object BooleanSerializer : LapisSerializer<Boolean> {
 internal object BooleanArraySerializer : LapisSerializer<BooleanArray> {
 
 	override fun serialize(stream: OutputStream, data: BooleanArray) {
+		require(data.size <= MAX_PAYLOAD_BYTES) { "RPC BooleanArray exceeds $MAX_PAYLOAD_BYTES elements" }
 		val dataStream = DataOutputStream(stream)
 		dataStream.writeInt(data.size)
 
@@ -66,10 +81,7 @@ internal object BooleanArraySerializer : LapisSerializer<BooleanArray> {
 
 	override fun deserialize(stream: InputStream): BooleanArray {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
-		require(size >= 0) {
-			"Invalid BooleanArray size: $size"
-		}
+		val size = dataStream.readValueLength(stream, elementBits = 1)
 
 		val result = BooleanArray(size)
 		var currentByte = 0
@@ -111,10 +123,7 @@ internal object CharArraySerializer : LapisSerializer<CharArray> {
 
 	override fun deserialize(stream: InputStream): CharArray {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
-		require(size >= 0) {
-			"Invalid CharArray size: $size"
-		}
+		val size = dataStream.readValueLength(stream, elementBits = 16)
 
 		val result = CharArray(size)
 		for (i in 0 until size) {
@@ -135,10 +144,7 @@ internal object StringSerializer : LapisSerializer<String> {
 
 	override fun deserialize(stream: InputStream): String {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
-		require(size >= 0) {
-			"Invalid String size: $size"
-		}
+		val size = dataStream.readValueLength(stream, elementBits = 8)
 
 		val stringBytes = ByteArray(size)
 		dataStream.readFully(stringBytes)
@@ -170,10 +176,7 @@ internal object ByteArraySerializer : LapisSerializer<ByteArray> {
 
 	override fun deserialize(stream: InputStream): ByteArray {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
-		require(size >= 0) {
-			"Invalid String size: $size"
-		}
+		val size = dataStream.readValueLength(stream, elementBits = 8)
 
 		val result = ByteArray(size)
 		dataStream.readFully(result)
@@ -207,10 +210,7 @@ internal object ShortArraySerializer : LapisSerializer<ShortArray> {
 
 	override fun deserialize(stream: InputStream): ShortArray {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
-		require(size >= 0) {
-			"Invalid ShortArray size: $size"
-		}
+		val size = dataStream.readValueLength(stream, elementBits = 16)
 
 		val result = ShortArray(size)
 		for (i in 0 until size) {
@@ -245,10 +245,7 @@ internal object IntArraySerializer : LapisSerializer<IntArray> {
 
 	override fun deserialize(stream: InputStream): IntArray {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
-		require(size >= 0) {
-			"Invalid IntArray size: $size"
-		}
+		val size = dataStream.readValueLength(stream, elementBits = 32)
 
 		val result = IntArray(size)
 		for (i in 0 until size) {
@@ -283,10 +280,7 @@ internal object LongArraySerializer : LapisSerializer<LongArray> {
 
 	override fun deserialize(stream: InputStream): LongArray {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
-		require(size >= 0) {
-			"Invalid LongArray size: $size"
-		}
+		val size = dataStream.readValueLength(stream, elementBits = 64)
 
 		val result = LongArray(size)
 		for (i in 0 until size) {
@@ -321,10 +315,7 @@ internal object FloatArraySerializer : LapisSerializer<FloatArray> {
 
 	override fun deserialize(stream: InputStream): FloatArray {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
-		require(size >= 0) {
-			"Invalid FloatArray size: $size"
-		}
+		val size = dataStream.readValueLength(stream, elementBits = 32)
 
 		val result = FloatArray(size)
 		for (i in 0 until size) {
@@ -359,10 +350,7 @@ internal object DoubleArraySerializer : LapisSerializer<DoubleArray> {
 
 	override fun deserialize(stream: InputStream): DoubleArray {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
-		require(size >= 0) {
-			"Invalid DoubleArray size: $size"
-		}
+		val size = dataStream.readValueLength(stream, elementBits = 64)
 
 		val result = DoubleArray(size)
 		for (i in 0 until size) {
@@ -424,7 +412,7 @@ internal object UShortArraySerializer : LapisSerializer<UShortArray> {
 
 	override fun deserialize(stream: InputStream): UShortArray {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
+		val size = dataStream.readValueLength(stream, elementBits = 16)
 		return UShortArray(size) { dataStream.readShort().toUShort() }
 	}
 }
@@ -454,7 +442,7 @@ internal object UIntArraySerializer : LapisSerializer<UIntArray> {
 
 	override fun deserialize(stream: InputStream): UIntArray {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
+		val size = dataStream.readValueLength(stream, elementBits = 32)
 		return UIntArray(size) { dataStream.readInt().toUInt() }
 	}
 }
@@ -485,7 +473,7 @@ internal object ULongArraySerializer : LapisSerializer<ULongArray> {
 
 	override fun deserialize(stream: InputStream): ULongArray {
 		val dataStream = DataInputStream(stream)
-		val size = dataStream.readInt()
+		val size = dataStream.readValueLength(stream, elementBits = 64)
 		return ULongArray(size) { dataStream.readLong().toULong() }
 	}
 }

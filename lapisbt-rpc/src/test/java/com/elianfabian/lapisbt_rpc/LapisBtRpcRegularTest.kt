@@ -11,6 +11,7 @@ import com.elianfabian.lapisbt_rpc.annotation.LapisMethod
 import com.elianfabian.lapisbt_rpc.annotation.LapisParam
 import com.elianfabian.lapisbt_rpc.annotation.LapisRpc
 import com.elianfabian.lapisbt_rpc.exception.LapisRemoteException
+import com.elianfabian.lapisbt_rpc.serializer.LapisSerializer
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -31,7 +32,11 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
+import java.io.DataOutputStream
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
+import kotlin.reflect.KClass
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -66,8 +71,14 @@ class LapisBtRpcRegularTest {
 	private suspend fun TestScope.setupConnection(
 		phoneMetadataProvider: LapisMetadataProvider<Any?>? = null,
 		peripheralMetadataProvider: LapisMetadataProvider<Any?>? = null,
+		phoneSerializationStrategy: LapisSerializationStrategy? = null,
 	) {
-		phoneRpc = LapisBtRpc.newInstance(phone.lapisBt, metadataProvider = phoneMetadataProvider, logger = LapisLogger.console())
+		phoneRpc = LapisBtRpc.newInstance(
+			phone.lapisBt,
+			metadataProvider = phoneMetadataProvider,
+			serializationStrategy = phoneSerializationStrategy,
+			logger = LapisLogger.console(),
+		)
 		peripheralRpc = LapisBtRpc.newInstance(peripheral.lapisBt, metadataProvider = peripheralMetadataProvider, logger = LapisLogger.console())
 
 		peripheralRpc.registerBluetoothServerService<RegularService>(phone.address, serviceImpl)
@@ -105,6 +116,28 @@ class LapisBtRpcRegularTest {
 
 		val result = client.withParams(10, "abc")
 		assertThat(result).isEqualTo(13) // 10 + 3
+	}
+
+	@Test
+	fun `invalid argument gets a remote error and the connection remains usable`() = runTest(timeout = 8.seconds) {
+		val malformedString = object : LapisSerializer<String> {
+			override fun serialize(stream: OutputStream, data: String) {
+				DataOutputStream(stream).writeInt(64)
+			}
+
+			override fun deserialize(stream: InputStream): String = StringSerializer.deserialize(stream)
+		}
+		setupConnection(phoneSerializationStrategy = object : LapisSerializationStrategy {
+			override fun serializerForClass(type: KClass<*>): LapisSerializer<*>? =
+				if (type == String::class) malformedString else null
+		})
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+
+		val failure = runCatching { client.withParams(1, "bad length") }.exceptionOrNull()
+
+		assertThat(failure).isInstanceOf(LapisRemoteException::class.java)
+		assertThat(failure?.message).isEqualTo("Invalid RPC request data")
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
 	}
 
 	@Test

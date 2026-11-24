@@ -1,13 +1,19 @@
 package com.elianfabian.lapisbt_rpc.serializer
 
+import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.MAX_PAYLOAD_BYTES
+import com.elianfabian.lapisbt_rpc.RpcPacketFormatException
 import com.elianfabian.lapisbt_rpc.model.CompleteBluetoothPacket
 import com.elianfabian.lapisbt_rpc.model.LapisRpcPacket
+import java.io.ByteArrayInputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 
 internal object LapisPacketSerializer {
+
+	private const val MAX_ARGUMENTS = 255
+	private const val MIN_ARGUMENT_BYTES = Short.SIZE_BYTES + Int.SIZE_BYTES
 
 	fun serialize(stream: OutputStream, packet: LapisRpcPacket) {
 		val output = DataOutputStream(stream)
@@ -59,7 +65,7 @@ internal object LapisPacketSerializer {
 	}
 
 	fun deserialize(type: CompleteBluetoothPacket.Type, stream: InputStream): LapisRpcPacket {
-		val input = DataInputStream(stream)
+		val input = PacketInput(stream)
 		val requestId = input.readInt()
 
 		return when (type) {
@@ -67,6 +73,9 @@ internal object LapisPacketSerializer {
 				val serviceName = input.readUTF()
 				val methodName = input.readUTF()
 				val argsSize = input.readInt()
+				if (argsSize !in 0..MAX_ARGUMENTS || !input.hasBytes(argsSize * MIN_ARGUMENT_BYTES + Int.SIZE_BYTES)) {
+					throw RpcPacketFormatException("Invalid RPC argument count: $argsSize")
+				}
 
 				val args = mutableMapOf<String, ByteArray>()
 				repeat(argsSize) {
@@ -151,10 +160,15 @@ internal object LapisPacketSerializer {
 		write(bytes)
 	}
 
-	private fun DataInputStream.readByteArray(): ByteArray {
-		val size = readInt()
-		val bytes = ByteArray(size)
-		readFully(bytes)
-		return bytes
+	private class PacketInput(private val source: InputStream) : DataInputStream(source) {
+		fun hasBytes(count: Int): Boolean = source !is ByteArrayInputStream || count <= source.available()
+
+		fun readByteArray(): ByteArray {
+			val size = readInt()
+			if (size !in 0..MAX_PAYLOAD_BYTES || !hasBytes(size)) {
+				throw RpcPacketFormatException("Invalid RPC field length: $size")
+			}
+			return ByteArray(size).also { readFully(it) }
+		}
 	}
 }

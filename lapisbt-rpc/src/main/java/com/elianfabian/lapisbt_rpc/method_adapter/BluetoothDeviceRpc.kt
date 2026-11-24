@@ -68,6 +68,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.IOException
 import java.lang.reflect.Method
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -217,7 +218,12 @@ internal class BluetoothDeviceRpc(
 					if (_handshake != null && packetProcessor.encryption == null && completePacket.type != CompleteBluetoothPacket.Type.Handshake) {
 						throw LapisEncryptionException("Received application data before the encryption handshake completed")
 					}
-					val packet = LapisPacketSerializer.deserialize(completePacket.type, completePacket.payloadStream)
+					val packet = try {
+						LapisPacketSerializer.deserialize(completePacket.type, completePacket.payloadStream)
+					}
+					catch (e: IOException) {
+						throw e as? RpcPacketFormatException ?: RpcPacketFormatException("Invalid RPC message", e)
+					}
 					processPacket(packet)
 				}
 			}
@@ -245,7 +251,16 @@ internal class BluetoothDeviceRpc(
 			"processPacket($deviceAddress): $packet"
 		}
 		when (packet) {
-			is LapisRpcPacket.Request -> _scope.launch { processRequest(packet) }
+			is LapisRpcPacket.Request -> _scope.launch {
+				try {
+					processRequest(packet)
+				}
+				catch (e: IOException) {
+					_pendingServerMethodByRequestId.remove(packet.requestId)
+					logger.error(TAG, e) { "Invalid data for RPC request ${packet.requestId}" }
+					sendErrorMessage(packet.requestId, "Invalid RPC request data")
+				}
+			}
 			is LapisRpcPacket.Response -> processResponse(packet)
 			is LapisRpcPacket.ErrorResponse -> processErrorResponse(packet)
 			is LapisRpcPacket.Cancellation -> processCancellation(packet)
