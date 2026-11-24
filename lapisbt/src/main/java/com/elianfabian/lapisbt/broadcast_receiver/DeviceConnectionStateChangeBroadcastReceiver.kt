@@ -7,7 +7,7 @@ import android.os.Build
 import com.elianfabian.lapisbt.util.AndroidBluetoothDevice
 
 internal class DeviceConnectionStateChangeBroadcastReceiver(
-	private val onDisconnected: (device: AndroidBluetoothDevice, transport: Int) -> Unit,
+	private val onDisconnected: (device: AndroidBluetoothDevice, transport: Int?) -> Unit,
 ) : BroadcastReceiver() {
 
 	@Suppress("DEPRECATION")
@@ -17,7 +17,7 @@ internal class DeviceConnectionStateChangeBroadcastReceiver(
 		val transport = if (Build.VERSION.SDK_INT >= 33) {
 			intent.getIntExtra(AndroidBluetoothDevice.EXTRA_TRANSPORT, AndroidBluetoothDevice.TRANSPORT_AUTO)
 		}
-		else AndroidBluetoothDevice.TRANSPORT_AUTO
+		else null
 		onDisconnected(device, transport)
 	}
 }

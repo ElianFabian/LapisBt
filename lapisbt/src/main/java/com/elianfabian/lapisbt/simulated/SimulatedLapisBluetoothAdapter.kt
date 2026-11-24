@@ -29,6 +29,7 @@ internal class SimulatedLapisBluetoothAdapter(
 
 	override val name: String?
 		get() {
+			checkConnectPermission()
 			return if (_realAdapter != null) {
 				_realAdapter.name
 			}
@@ -58,6 +59,12 @@ internal class SimulatedLapisBluetoothAdapter(
 	private fun checkScanPermission() {
 		if (_realAdapter == null && config.apiLevel >= 31 && !config.isBluetoothScanGranted) {
 			throw SecurityException("BLUETOOTH_SCAN is required")
+		}
+	}
+
+	private fun checkConnectPermission() {
+		if (_realAdapter == null && config.apiLevel >= 31 && !config.isBluetoothConnectGranted) {
+			throw SecurityException("BLUETOOTH_CONNECT is required")
 		}
 	}
 
@@ -129,6 +136,7 @@ internal class SimulatedLapisBluetoothAdapter(
 	}
 
 	override fun getBondedDevices(): List<LapisBluetoothDevice> {
+		checkConnectPermission()
 		return environment.getBondedDevicesFor(address)
 	}
 }

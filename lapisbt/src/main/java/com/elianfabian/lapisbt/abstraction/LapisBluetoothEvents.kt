@@ -23,7 +23,7 @@ internal interface LapisBluetoothEvents {
 
 	data class DeviceDisconnectedEvent(
 		val device: LapisBluetoothDevice,
-		val transport: Int,
+		val transport: Int?,
 	)
 
 	data class DeviceFoundEvent(

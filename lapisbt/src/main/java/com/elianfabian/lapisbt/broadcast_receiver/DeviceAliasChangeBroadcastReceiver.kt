@@ -8,7 +8,7 @@ import android.os.Build
 import com.elianfabian.lapisbt.util.AndroidBluetoothDevice
 
 internal class DeviceAliasChangeBroadcastReceiver(
-	private val onAliasChanged: (androidDevice: AndroidBluetoothDevice, newAlias: String?) -> Unit,
+	private val onAliasChanged: (androidDevice: AndroidBluetoothDevice) -> Unit,
 ) : BroadcastReceiver() {
 
 	@SuppressLint("NewApi")
@@ -22,8 +22,6 @@ internal class DeviceAliasChangeBroadcastReceiver(
 		}
 
 		val device = intent.getParcelableExtra<AndroidBluetoothDevice>(AndroidBluetoothDevice.EXTRA_DEVICE) ?: return
-		val newAlias = device.alias
-
-		onAliasChanged(device, newAlias)
+		onAliasChanged(device)
 	}
 }

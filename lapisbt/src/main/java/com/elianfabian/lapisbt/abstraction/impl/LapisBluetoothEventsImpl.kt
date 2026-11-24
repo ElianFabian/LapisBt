@@ -117,7 +117,7 @@ internal class LapisBluetoothEventsImpl(
 	)
 
 	private val _deviceAliasChangeReceiver = DeviceAliasChangeBroadcastReceiver(
-		onAliasChanged = { androidDevice, _ ->
+		onAliasChanged = { androidDevice ->
 			logger.verbose(TAG) {
 				"onAliasChanged($androidDevice)"
 			}

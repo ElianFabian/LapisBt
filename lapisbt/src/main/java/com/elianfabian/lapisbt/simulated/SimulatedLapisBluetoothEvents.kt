@@ -6,7 +6,6 @@ import com.elianfabian.lapisbt.abstraction.LapisBluetoothDevice
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothEvents
 import com.elianfabian.lapisbt.abstraction.impl.LapisBluetoothEventsImpl
 import com.elianfabian.lapisbt.logger.LapisLogger
-import com.elianfabian.lapisbt.util.AndroidBluetoothDevice
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -71,7 +70,7 @@ internal class SimulatedLapisBluetoothEvents(
 		_deviceFoundFlow.tryEmit(LapisBluetoothEvents.DeviceFoundEvent(device, rssi))
 	}
 
-	fun emitDeviceDisconnected(device: LapisBluetoothDevice, transport: Int = AndroidBluetoothDevice.TRANSPORT_BREDR) {
+	fun emitDeviceDisconnected(device: LapisBluetoothDevice, transport: Int? = null) {
 		_deviceDisconnectedFlow.tryEmit(LapisBluetoothEvents.DeviceDisconnectedEvent(device, transport))
 	}
 

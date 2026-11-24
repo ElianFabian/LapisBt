@@ -1,5 +1,6 @@
 package com.elianfabian.lapisbt.abstraction.impl
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothStatusCodes
 import android.os.Build
 import androidx.annotation.RequiresApi
@@ -15,21 +16,42 @@ internal class LapisBluetoothDeviceImpl(
 
 	override val address: String get() = device.address
 
-	override val name: String? get() = device.name
+	override val name: String?
+		get() = try {
+			device.name
+		}
+		catch (_: SecurityException) {
+			null
+		}
 
 	override val alias: String?
-		get() = if (Build.VERSION.SDK_INT >= 30) {
-			device.alias
+		get() = try {
+			if (Build.VERSION.SDK_INT >= 30) device.alias else null
 		}
-		else null
+		catch (_: SecurityException) {
+			null
+		}
 
-	override val uuids: List<UUID>? get() = device.uuids?.map { it.uuid }
+	override val uuids: List<UUID>?
+		get() = try {
+			device.uuids?.map { it.uuid }
+		}
+		catch (_: SecurityException) {
+			null
+		}
 
 	override val deviceClass: Int?
-		get() = device.bluetoothClass?.deviceClass
+		get() = readBluetoothClass()?.deviceClass
 
 	override val majorDeviceClass: Int?
-		get() = device.bluetoothClass?.majorDeviceClass
+		get() = readBluetoothClass()?.majorDeviceClass
+
+	private fun readBluetoothClass() = try {
+		device.bluetoothClass
+	}
+	catch (_: SecurityException) {
+		null
+	}
 
 	override val addressType: Int
 		get() = if (Build.VERSION.SDK_INT >= 35) {
@@ -38,39 +60,61 @@ internal class LapisBluetoothDeviceImpl(
 		else -1
 
 	override val type: Int
-		get() = device.type
-
-	override val bondState: Int
-		get() {
-			return device.bondState
+		get() = try {
+			device.type
+		}
+		catch (_: SecurityException) {
+			AndroidBluetoothDevice.DEVICE_TYPE_UNKNOWN
 		}
 
+	override val bondState: Int
+		get() = try {
+			device.bondState
+		}
+		catch (_: SecurityException) {
+			AndroidBluetoothDevice.BOND_NONE
+		}
+
+	// LapisBtImpl reports permission loss during RFCOMM socket setup.
+	@SuppressLint("MissingPermission")
 	override fun createRfcommSocketToServiceRecord(uuid: UUID): LapisBluetoothSocket {
 		val bluetoothSocket = device.createRfcommSocketToServiceRecord(uuid)
 		return LapisBluetoothSocketImpl(bluetoothSocket)
 	}
 
+	@SuppressLint("MissingPermission")
 	override fun createInsecureRfcommSocketToServiceRecord(uuid: UUID): LapisBluetoothSocket {
 		val bluetoothSocket = device.createInsecureRfcommSocketToServiceRecord(uuid)
 		return LapisBluetoothSocketImpl(bluetoothSocket)
 	}
 
-	override fun createBond(): Boolean {
-		// Requires API level 19
-		return device.createBond()
+	override fun createBond(): Boolean = try {
+		device.createBond()
+	}
+	catch (_: SecurityException) {
+		false
 	}
 
 	@RequiresApi(31)
-	override fun setAlias(alias: String?): Int {
-		return device.setAlias(alias)
+	override fun setAlias(alias: String?): Int = try {
+		device.setAlias(alias)
+	}
+	catch (_: SecurityException) {
+		BluetoothStatusCodes.ERROR_MISSING_BLUETOOTH_CONNECT_PERMISSION
 	}
 
-	override fun setPin(pin: ByteArray): Boolean {
-		return device.setPin(pin)
+	override fun setPin(pin: ByteArray): Boolean = try {
+		device.setPin(pin)
+	}
+	catch (_: SecurityException) {
+		false
 	}
 
-	override fun fetchUuidsWithSdp(): Boolean {
-		return device.fetchUuidsWithSdp()
+	override fun fetchUuidsWithSdp(): Boolean = try {
+		device.fetchUuidsWithSdp()
+	}
+	catch (_: SecurityException) {
+		false
 	}
 
 	@InternalBluetoothReflectionApi

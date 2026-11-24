@@ -1,5 +1,6 @@
 package com.elianfabian.lapisbt.abstraction.impl
 
+import android.annotation.SuppressLint
 import android.bluetooth.BluetoothSocket
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothDevice
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothSocket
@@ -19,6 +20,8 @@ internal class LapisBluetoothSocketImpl(
 	override val remoteDevice: LapisBluetoothDevice = LapisBluetoothDeviceImpl(socket.remoteDevice)
 
 
+	// LapisBtImpl reports permission loss from the blocking connect call.
+	@SuppressLint("MissingPermission")
 	override fun connect() {
 		socket.connect()
 	}

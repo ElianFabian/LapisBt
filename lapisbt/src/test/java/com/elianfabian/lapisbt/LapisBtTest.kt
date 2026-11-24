@@ -402,6 +402,50 @@ class LapisBtTest {
 	}
 
 	@Test
+	fun `scan without Connect permission returns addresses and withholds protected metadata`() = runTest {
+		val scanner = environment.createDevice(config = SimulatedBluetoothConfiguration(isBluetoothConnectGranted = false))
+		val peer = environment.createDevice(name = "Nearby device")
+
+		assertThat(scanner.lapisBt.startScan()).isEqualTo(LapisBt.ScanResult.Success)
+		val scanned = scanner.lapisBt.scannedDevices.first { found -> found.any { it.device.address == peer.address } }
+			.first { it.device.address == peer.address }.device
+
+		assertThat(scanned.name).isNull()
+		assertThat(scanned.uuids).isNull()
+		assertThat(scanner.lapisBt.startDevicePairing(peer.address)).isFalse()
+	}
+
+	@Test
+	fun `scan still succeeds when Android denies a bonded device refresh`() = runTest {
+		val logger = LapisLogger.Silent
+		val config = SimulatedBluetoothConfiguration()
+		val helper = SimulatedAndroidHelper(config, context = null)
+		val events = SimulatedLapisBluetoothEvents(context = null, logger = logger, androidHelper = helper)
+		val baseAdapter = SimulatedLapisBluetoothAdapter(events, config, environment, context = null)
+		var revoked = false
+		val adapter = object : LapisBluetoothAdapter by baseAdapter {
+			override fun getBondedDevices(): List<LapisBluetoothDevice> {
+				if (revoked) throw SecurityException("BLUETOOTH_CONNECT was revoked")
+				return baseAdapter.getBondedDevices()
+			}
+
+			override fun setName(name: String): Boolean {
+				if (revoked) throw SecurityException("BLUETOOTH_CONNECT was revoked")
+				return baseAdapter.setName(name)
+			}
+		}
+		val lapisBt = LapisBtImpl(adapter, helper, events, logger)
+		try {
+			revoked = true
+			assertThat(lapisBt.startScan()).isEqualTo(LapisBt.ScanResult.Success)
+			assertThat(lapisBt.setBluetoothDeviceName("new name")).isFalse()
+		}
+		finally {
+			lapisBt.dispose()
+		}
+	}
+
+	@Test
 	fun `scan operations handle platform permission revocation during the getter`() = runTest {
 		val logger = LapisLogger.Silent
 		val config = SimulatedBluetoothConfiguration()

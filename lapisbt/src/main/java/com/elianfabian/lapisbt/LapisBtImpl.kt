@@ -3,6 +3,7 @@ package com.elianfabian.lapisbt
 import android.bluetooth.BluetoothAdapter
 import com.elianfabian.lapisbt.abstraction.AndroidHelper
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothAdapter
+import com.elianfabian.lapisbt.abstraction.LapisBluetoothDevice
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothEvents
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothServerSocket
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothSocket
@@ -103,10 +104,7 @@ internal class LapisBtImpl(
 		)
 
 	private val _bluetoothDeviceName = MutableStateFlow<String?>(
-		if (androidHelper.isBluetoothConnectGranted()) {
-			lapisAdapter.name
-		}
-		else null
+		readConnectState(null) { lapisAdapter.name }
 	)
 	override val bluetoothDeviceName = _bluetoothDeviceName.asStateFlow()
 
@@ -134,8 +132,8 @@ internal class LapisBtImpl(
 	private val _activeBluetoothServersUuids = MutableStateFlow(emptyList<UUID>())
 	override val activeBluetoothServersUuids = _activeBluetoothServersUuids.asStateFlow()
 
-	private val _bluetoothServerSocketByServiceUuid: MutableMap<UUID, LapisBluetoothServerSocket> = ConcurrentHashMap()
-	private val _clientSocketByAddress: MutableMap<BluetoothDevice.Address, LapisBluetoothSocket> = ConcurrentHashMap()
+	private val _bluetoothServerSocketByServiceUuid = ConcurrentHashMap<UUID, LapisBluetoothServerSocket>()
+	private val _clientSocketByAddress = ConcurrentHashMap<BluetoothDevice.Address, LapisBluetoothSocket>()
 	private val _connectionAttemptByAddress = ConcurrentHashMap<BluetoothDevice.Address, Job>()
 	private val _readMutex = KeyedMutex<BluetoothDevice.Address>()
 	private val _writeMutex = KeyedMutex<BluetoothDevice.Address>()
@@ -205,7 +203,7 @@ internal class LapisBtImpl(
 		// - Immediately calling BluetoothAdapter.getName() after calling BluetoothAdapter.setName(...) won't return the new name
 		// - When we set the name on a device that does not support it the change will be visible during scanning,
 		// but if we go to settings the name will reset to the previous one (but it will persist during app or phone restarts, at least on Realme)
-		return lapisAdapter.setName(newName)
+		return readConnectState(false) { lapisAdapter.setName(newName) }
 	}
 
 	override fun startScan(): LapisBt.ScanResult {
@@ -304,6 +302,31 @@ internal class LapisBtImpl(
 			fallback
 		}
 	}
+
+	private inline fun <T> readConnectState(fallback: T, read: () -> T): T {
+		if (!androidHelper.isBluetoothConnectGranted()) return fallback
+		return try {
+			read()
+		}
+		catch (e: SecurityException) {
+			logger.debug(TAG) { "Bluetooth Connect access unavailable: ${e.message}" }
+			fallback
+		}
+	}
+
+	private fun LapisBluetoothDevice.toAvailableModel(connectionState: BluetoothDevice.ConnectionState): BluetoothDevice =
+		readConnectState(null) { toModel(connectionState) } ?: BluetoothDevice(
+			address = BluetoothDevice.Address(address),
+			name = null,
+			alias = null,
+			addressType = BluetoothDevice.AddressType.Unknown,
+			deviceClass = BluetoothDevice.DeviceClass.UnknownValue(null),
+			majorDeviceClass = BluetoothDevice.MajorDeviceClass.UnknownValue(null),
+			type = BluetoothDevice.Type.Unknown,
+			uuids = null,
+			pairingState = BluetoothDevice.PairingState.None,
+			connectionState = connectionState,
+		)
 
 	override fun clearScannedDevices() {
 		checkIsNotDisposed()
@@ -486,7 +509,7 @@ internal class LapisBtImpl(
 		val androidDevice = lapisAdapter.getRemoteDevice(deviceAddress.value)
 		val isConnected = _clientSocketByAddress[deviceAddress]?.isConnected == true
 
-		return androidDevice.toModel(
+		return androidDevice.toAvailableModel(
 			connectionState = if (isConnected) {
 				BluetoothDevice.ConnectionState.Connected
 			}
@@ -501,9 +524,7 @@ internal class LapisBtImpl(
 		logger.debug(TAG) {
 			"startDevicePairing($deviceAddress): Starting process..."
 		}
-		val device = lapisAdapter.getRemoteDevice(deviceAddress.value)
-
-		if (device.createBond()) {
+		if (readConnectState(false) { lapisAdapter.getRemoteDevice(deviceAddress.value).createBond() }) {
 			updateDeviceInAllLists(deviceAddress) { device ->
 				device.copy(connectionState = BluetoothDevice.ConnectionState.Disconnected)
 			}
@@ -527,9 +548,7 @@ internal class LapisBtImpl(
 		checkIsNotDisposed()
 		if (!isBluetoothClassicSupported) return false
 
-		val device = lapisAdapter.getRemoteDevice(deviceAddress.value)
-
-		if (device.removeBond()) {
+		if (readConnectState(false) { lapisAdapter.getRemoteDevice(deviceAddress.value).removeBond() }) {
 			_unpairingsStarted.add(deviceAddress)
 			return true
 		}
@@ -542,9 +561,7 @@ internal class LapisBtImpl(
 		checkIsNotDisposed()
 		if (!isBluetoothClassicSupported) return false
 
-		val device = lapisAdapter.getRemoteDevice(deviceAddress.value)
-
-		if (device.cancelBondProcess()) {
+		if (readConnectState(false) { lapisAdapter.getRemoteDevice(deviceAddress.value).cancelBondProcess() }) {
 			_pairingsStarted.remove(deviceAddress)
 			return true
 		}
@@ -689,9 +706,7 @@ internal class LapisBtImpl(
 			isScanning.first { !it }
 		}
 
-		val lapisDevice = lapisAdapter.getRemoteDevice(deviceAddress.value)
-
-		val sdpFetchTask = async {
+		val sdpFetchTask = async(start = CoroutineStart.UNDISPATCHED) {
 			withTimeoutOrNull(timeout) {
 				bluetoothEvents.deviceUuidsChangedFlow.first {
 					it.androidDevice.address == deviceAddress.value
@@ -699,7 +714,7 @@ internal class LapisBtImpl(
 			}
 		}
 
-		val initiated = lapisDevice.fetchUuidsWithSdp()
+		val initiated = readConnectState(false) { lapisAdapter.getRemoteDevice(deviceAddress.value).fetchUuidsWithSdp() }
 		if (!initiated) {
 			logger.warning(TAG) { "getUuidsWithSdp($deviceAddress): Failed to initiate SDP fetch." }
 			sdpFetchTask.cancel()
@@ -749,9 +764,7 @@ internal class LapisBtImpl(
 				_isConnectPermissionGranted.value = androidHelper.isBluetoothConnectGranted()
 				_isScanPermissionGranted.value = androidHelper.isBluetoothScanGranted()
 
-				if (androidHelper.isBluetoothConnectGranted()) {
-					_bluetoothDeviceName.value = lapisAdapter.name
-				}
+				_bluetoothDeviceName.value = readConnectState(null) { lapisAdapter.name }
 			}
 		}
 		_scope.launch {
@@ -825,7 +838,7 @@ internal class LapisBtImpl(
 										)
 									)
 								}
-								else existingScannedDevice.copy(device = bondStateChangeLapisDevice.toModel(connectionState = connectionState))
+								else existingScannedDevice.copy(device = bondStateChangeLapisDevice.toAvailableModel(connectionState = connectionState))
 							}
 							else existingScannedDevice
 						}
@@ -833,7 +846,7 @@ internal class LapisBtImpl(
 					_pairedDevices.update { devices ->
 						val existingDevice = devices.firstOrNull { it.address.value == bondStateChangeLapisDevice.address }
 						if (existingDevice != null) {
-							lapisAdapter.getBondedDevices().orEmpty().map { lapisDevice ->
+							readConnectState(emptyList()) { lapisAdapter.getBondedDevices().orEmpty() }.map { lapisDevice ->
 								val connectionState = if (existingDevice.connectionState == BluetoothDevice.ConnectionState.Connecting) {
 									BluetoothDevice.ConnectionState.Connecting
 								}
@@ -844,16 +857,16 @@ internal class LapisBtImpl(
 									else BluetoothDevice.ConnectionState.Disconnected
 								}
 
-								lapisDevice.toModel(connectionState = connectionState)
+								lapisDevice.toAvailableModel(connectionState = connectionState)
 							}
 						}
 						else {
-							lapisAdapter.getBondedDevices().orEmpty().map { lapisDevice ->
+							readConnectState(emptyList()) { lapisAdapter.getBondedDevices().orEmpty() }.map { lapisDevice ->
 								val connectionState = if (_clientSocketByAddress[BluetoothDevice.Address(lapisDevice.address)]?.isConnected == true) {
 									BluetoothDevice.ConnectionState.Connected
 								}
 								else BluetoothDevice.ConnectionState.Disconnected
-								lapisDevice.toModel(connectionState = connectionState)
+								lapisDevice.toAvailableModel(connectionState = connectionState)
 							}
 						}
 					}
@@ -869,7 +882,7 @@ internal class LapisBtImpl(
 									}
 									else BluetoothDevice.ConnectionState.Disconnected
 								}
-								bondStateChangeLapisDevice.toModel(connectionState = connectionState)
+								bondStateChangeLapisDevice.toAvailableModel(connectionState = connectionState)
 							}
 							else existingDevice
 						}
@@ -958,7 +971,7 @@ internal class LapisBtImpl(
 				// even when trying to bond, and if no action is taking the dialog
 				// times out, and then this event happens.
 				// To solve it we just manually check the corresponding client socket.
-				if (targetDeviceAddress !in _clientSocketByAddress) {
+				if (!_clientSocketByAddress.containsKey(targetDeviceAddress)) {
 					return@collect
 				}
 
@@ -1008,7 +1021,7 @@ internal class LapisBtImpl(
 				logger.verbose(TAG) {
 					"Device found: ${lapisDevice.address} (RSSI: $rssi)"
 				}
-				val newDevice = lapisDevice.toModel(
+				val newDevice = lapisDevice.toAvailableModel(
 					connectionState = BluetoothDevice.ConnectionState.Disconnected,
 				)
 
@@ -1191,12 +1204,10 @@ internal class LapisBtImpl(
 				_isConnectPermissionGranted,
 				_isScanPermissionGranted,
 			) { isBluetoothOn, isBluetoothConnectPermissionGranted, isBluetoothScanPermissionGranted ->
-				if (isBluetoothOn) {
+				if (isBluetoothOn || !isBluetoothConnectPermissionGranted) {
 					updateDevices()
 				}
-				if (isBluetoothConnectPermissionGranted) {
-					_bluetoothDeviceName.value = lapisAdapter.name
-				}
+				_bluetoothDeviceName.value = readConnectState(null) { lapisAdapter.name }
 				_isScanning.value = isBluetoothOn && isBluetoothScanPermissionGranted && readScanState(false) { lapisAdapter.isDiscovering }
 				_scanMode.value = if (isBluetoothOn && isBluetoothScanPermissionGranted) {
 					readScanState(LapisBt.ScanMode.None) { convertToScanMode(lapisAdapter.scanMode) }
@@ -1208,14 +1219,15 @@ internal class LapisBtImpl(
 
 	private fun updateDevices() {
 		if (!androidHelper.isBluetoothConnectGranted()) {
+			_pairedDevices.value = emptyList()
 			return
 		}
 
 		_pairedDevices.update { devices ->
-			lapisAdapter.getBondedDevices().orEmpty().map { lapisDevice ->
+			readConnectState(emptyList()) { lapisAdapter.getBondedDevices().orEmpty() }.map { lapisDevice ->
 				val targetDeviceAddress = BluetoothDevice.Address(lapisDevice.address)
 
-				lapisDevice.toModel(
+				lapisDevice.toAvailableModel(
 					connectionState = when {
 						_clientSocketByAddress[targetDeviceAddress]?.isConnected == true -> {
 							BluetoothDevice.ConnectionState.Connected
@@ -1242,7 +1254,7 @@ internal class LapisBtImpl(
 		}
 		_connectedDevices.update { devices ->
 			devices.mapNotNull { device ->
-				if (_clientSocketByAddress.contains(device.address)) {
+				if (_clientSocketByAddress.containsKey(device.address)) {
 					device
 				}
 				else {
@@ -1425,12 +1437,7 @@ internal class LapisBtImpl(
 				return LapisBt.ConnectionResult.CouldNotConnect
 			}
 			registered = true
-			try {
-				updateDevices()
-			}
-			catch (e: SecurityException) {
-				logger.debug(TAG) { "Permission revoked while refreshing bonded devices: ${e.message}" }
-			}
+			updateDevices()
 			_connectedDevices.update { devices -> devices.filterNot { it.address == device.address } + device }
 			updateDeviceInAllLists(device.address) { device }
 			_events.tryEmit(LapisBt.Event.OnDeviceConnected(device = device, connectedLocally = connectedLocally))
