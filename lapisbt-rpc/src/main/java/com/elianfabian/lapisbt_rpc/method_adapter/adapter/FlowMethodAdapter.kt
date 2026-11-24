@@ -3,35 +3,28 @@ package com.elianfabian.lapisbt_rpc.method_adapter.adapter
 import com.elianfabian.lapisbt.logger.LapisLogger
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.debug
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.error
-import com.elianfabian.lapisbt.logger.LapisLogger.Companion.verbose
 import com.elianfabian.lapisbt_rpc.getLapisRequestInfo
 import com.elianfabian.lapisbt_rpc.method_adapter.BluetoothDeviceRpc
 import com.elianfabian.lapisbt_rpc.method_adapter.LapisMethodAdapter
 import com.elianfabian.lapisbt_rpc.method_adapter.LapisServerService
 import com.elianfabian.lapisbt_rpc.model.LapisRequest
 import com.elianfabian.lapisbt_rpc.util.getFlowReturnType
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.merge
-import kotlinx.coroutines.flow.shareIn
-import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.reflect.KClass
 
@@ -43,15 +36,19 @@ internal class FlowMethodAdapter(
 
 	private val _scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-	private val _pendingChannelsByRequestId = ConcurrentHashMap<Int, SendChannel<Any?>>()
+	private val _callsLock = Any()
+	private val _callsByRequestId = mutableMapOf<Int, ActiveCall>()
+	private var _failure: Throwable? = null
 
-	private val _flowEnd = Any()
-	private data class FlowFailure(val cause: Throwable)
-	private val _connectionClosed = CompletableDeferred<FlowFailure>()
+	private class SharedCall {
+		var active: ActiveCall? = null
+	}
 
+	private class ActiveCall(val requestId: Int, val sharedCall: SharedCall, val sending: Job) {
+		val subscribers = mutableSetOf<SendChannel<Any?>>()
+	}
 
 	override fun dispose(cause: CancellationException) {
-		_connectionClosed.complete(FlowFailure(cause))
 		finishPendingFlows(cause)
 		_scope.cancel(cause)
 	}
@@ -63,67 +60,51 @@ internal class FlowMethodAdapter(
 	override fun shouldIntercept(method: Method): Boolean = method.returnType.kotlin == Flow::class
 
 	override fun functionCall(
-		requestId: Int,
 		serviceInterface: Class<*>,
 		method: Method,
 		args: Array<out Any?>?,
-	): Any {
-
-		// We convert it to a SharedFlow so that we don't waste resources creating multiple requests
-		// every time there's a new subscriber
-		// We also set "started" to "SharingStarted.WhileSubscribed(stopTimeoutMillis = 0)" since we want
-		// to immediately stop receiving values when the collection is canceled
-		// The user of this library can call the "shareIn(...)" operator again and set the parameters
-		// according to their needs
-		val sharedValues = callbackFlow {
-			_pendingChannelsByRequestId[requestId] = this@callbackFlow
-
-			try {
-				bluetoothDeviceRpc.sendRequest(
-					requestId = requestId,
-					serviceInterface = serviceInterface,
-					method = method,
-					args = args,
-				)
-				awaitClose()
-			}
-			finally {
-				logger.debug(TAG) {
-					"FlowMethodAdapter: Flow collection for request $requestId (${method.name}) is closing (isActive=$isActive)"
-				}
-				if (_pendingChannelsByRequestId.remove(requestId, this@callbackFlow)) {
-					_scope.launch {
+	): Flow<Any?> {
+		val sharedCall = SharedCall()
+		return callbackFlow {
+			// Concurrent collectors share the live call. A later collection starts a new one.
+			val call = synchronized(_callsLock) {
+				_failure?.let { throw it }
+				val activeCall = sharedCall.active ?: run {
+					val requestId = bluetoothDeviceRpc.registerClientRequest(method)
+					val sending = _scope.launch(start = CoroutineStart.LAZY) {
 						try {
-							bluetoothDeviceRpc.cancel(requestId = requestId)
+							bluetoothDeviceRpc.sendRequest(requestId, serviceInterface, method, args)
 						}
-						catch (e: Exception) {
-							logger.error(TAG, e) {
-								"Failed to send cancellation for $requestId"
-							}
+						catch (e: Throwable) {
+							finishCall(requestId, e)
 						}
 					}
-				}
-			}
-		}
-			.buffer(capacity = Int.MAX_VALUE)
-			.catch { emit(FlowFailure(it)) }
-			.shareIn(
-				scope = _scope,
-				started = SharingStarted.WhileSubscribed(stopTimeoutMillis = 0),
-				replay = 0,
-			)
-		// A SharedFlow keeps its collectors alive after the sharing scope stops.
-		return merge(sharedValues, flow { emit(_connectionClosed.await()) })
-			.transformWhile { value ->
-				when {
-					value === _flowEnd -> false
-					value is FlowFailure -> throw value.cause
-					else -> {
-						emit(value)
-						true
+					ActiveCall(requestId, sharedCall, sending).also {
+						sharedCall.active = it
+						_callsByRequestId[requestId] = it
 					}
 				}
+				activeCall.subscribers.add(this@callbackFlow)
+				activeCall
 			}
+
+			call.sending.start()
+			awaitClose {
+				val cancelCall = synchronized(_callsLock) {
+					call.subscribers.remove(this@callbackFlow)
+					if (call.sharedCall.active !== call || call.subscribers.isNotEmpty()) {
+						false
+					}
+					else {
+						removeCall(call)
+						bluetoothDeviceRpc.retireClientRequest(call.requestId)
+					}
+				}
+				if (cancelCall) {
+					bluetoothDeviceRpc.notifyClientCancellation(call.requestId, call.sending)
+				}
+			}
+		}.buffer(capacity = Int.MAX_VALUE)
 	}
 
 	override suspend fun onReceiveRequest(request: LapisRequest, server: LapisServerService) {
@@ -158,40 +139,44 @@ internal class FlowMethodAdapter(
 	}
 
 	override fun onEnd(requestId: Int) {
-		logger.debug(TAG) {
-			"FlowMethodAdapter: Flow for request $requestId has ended"
-		}
-
-		val channel = _pendingChannelsByRequestId.remove(requestId)
-		channel?.trySend(_flowEnd)
-		channel?.close()
+		finishCall(requestId)
 	}
 
 	override fun onResult(requestId: Int, result: Any?) {
-		logger.debug(TAG) {
-			"FlowMethodAdapter: Received result for request $requestId: $result"
+		synchronized(_callsLock) {
+			_callsByRequestId[requestId]?.subscribers?.forEach { it.trySend(result) }
 		}
-
-		_pendingChannelsByRequestId[requestId]?.trySend(result)
 	}
 
 	override fun onErrorMessage(requestId: Int, throwable: Throwable) {
-		logger.debug(TAG) {
-			"FlowMethodAdapter: Error in Flow for request $requestId: ${throwable.message}"
-		}
-		_pendingChannelsByRequestId.remove(requestId)?.close(throwable)
+		finishCall(requestId, throwable)
 	}
 
 	override suspend fun onAllRequestsFailed(throwable: Throwable) {
 		finishPendingFlows(throwable)
 	}
 
-	private fun finishPendingFlows(cause: Throwable) {
-		_pendingChannelsByRequestId.forEach { (requestId, channel) ->
-			if (_pendingChannelsByRequestId.remove(requestId, channel)) {
-				channel.close(cause)
-			}
+	private fun finishCall(requestId: Int, cause: Throwable? = null) {
+		val subscribers = synchronized(_callsLock) {
+			val call = _callsByRequestId[requestId] ?: return
+			removeCall(call)
+			bluetoothDeviceRpc.retireClientRequest(requestId)
+			call.subscribers.toList()
 		}
+		subscribers.forEach { it.close(cause) }
+	}
+
+	private fun removeCall(call: ActiveCall) {
+		_callsByRequestId.remove(call.requestId)
+		call.sharedCall.active = null
+	}
+
+	private fun finishPendingFlows(cause: Throwable) {
+		val requestIds = synchronized(_callsLock) {
+			_failure = cause
+			_callsByRequestId.keys.toList()
+		}
+		requestIds.forEach { finishCall(it, cause) }
 	}
 
 	companion object {

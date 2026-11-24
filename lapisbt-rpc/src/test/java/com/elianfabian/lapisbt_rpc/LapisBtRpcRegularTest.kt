@@ -13,6 +13,7 @@ import com.elianfabian.lapisbt_rpc.annotation.LapisRpc
 import com.elianfabian.lapisbt_rpc.exception.DeviceNotConnectedException
 import com.elianfabian.lapisbt_rpc.exception.LapisRemoteException
 import com.elianfabian.lapisbt_rpc.model.LapisRequest
+import com.elianfabian.lapisbt_rpc.model.LapisResponse
 import com.elianfabian.lapisbt_rpc.serializer.LapisSerializer
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CancellationException
@@ -79,10 +80,12 @@ class LapisBtRpcRegularTest {
 		phoneMetadataProvider: LapisMetadataProvider<Any?>? = null,
 		peripheralMetadataProvider: LapisMetadataProvider<Any?>? = null,
 		phoneSerializationStrategy: LapisSerializationStrategy? = null,
+		phoneInterceptor: LapisInterceptor? = null,
 		peripheralInterceptor: LapisInterceptor? = null,
 	) {
 		phoneRpc = LapisBtRpc.newInstance(
 			phone.lapisBt,
+			interceptor = phoneInterceptor,
 			metadataProvider = phoneMetadataProvider,
 			serializationStrategy = phoneSerializationStrategy,
 			logger = LapisLogger.console(),
@@ -183,6 +186,17 @@ class LapisBtRpcRegularTest {
 	}
 
 	@Test
+	fun `collecting the same return flow again starts a fresh request`() = runTest(timeout = 6.seconds) {
+		setupConnection()
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+		val stream = client.streamReturn(3)
+
+		assertThat(stream.toList()).containsExactly(0, 1, 2).inOrder()
+		assertThat(stream.toList()).containsExactly(0, 1, 2).inOrder()
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+	}
+
+	@Test
 	fun `empty return flow completes and the peer still answers calls`() = runTest(timeout = 5.seconds) {
 		setupConnection()
 		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
@@ -237,6 +251,77 @@ class LapisBtRpcRegularTest {
 		interceptionFinished.await()
 		assertThat(serviceImpl.holdCallStarted.isCompleted).isFalse()
 		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+	}
+
+	@Test
+	fun `cancelling a call stops local send preparation`() = runTest(timeout = 6.seconds) {
+		val intercepted = CompletableDeferred<Unit>()
+		val interceptionFinished = CompletableDeferred<Unit>()
+		setupConnection(phoneInterceptor = object : LapisInterceptor {
+			override suspend fun interceptOutgoingRequest(deviceAddress: BluetoothDevice.Address, request: LapisRequest) {
+				if (request.methodName == "holdCall") {
+					intercepted.complete(Unit)
+					try {
+						awaitCancellation()
+					}
+					finally {
+						interceptionFinished.complete(Unit)
+					}
+				}
+			}
+		})
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+		val call = launch { client.holdCall() }
+		intercepted.await()
+
+		call.cancelAndJoin()
+
+		interceptionFinished.await()
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+		assertThat(serviceImpl.holdCallStarted.isCompleted).isFalse()
+	}
+
+	@Test
+	fun `a late response after cancellation leaves the connection usable`() = runTest(timeout = 6.seconds) {
+		val responseReady = CompletableDeferred<Int>()
+		val cancellationReceived = CompletableDeferred<Unit>()
+		val responseSent = CompletableDeferred<Unit>()
+		val lateResponseDelivered = CompletableDeferred<Unit>()
+		setupConnection(
+			phoneInterceptor = object : LapisInterceptor {
+				override suspend fun interceptIncomingResponse(deviceAddress: BluetoothDevice.Address, response: LapisResponse) {
+					if (response.data == "late") lateResponseDelivered.complete(Unit)
+				}
+			},
+			peripheralInterceptor = object : LapisInterceptor {
+				override suspend fun interceptOutgoingResponse(deviceAddress: BluetoothDevice.Address, response: LapisResponse) {
+					if (response.data == "late") {
+						responseReady.complete(response.requestId)
+						cancellationReceived.await()
+					}
+				}
+
+				override suspend fun interceptIncomingCancellation(deviceAddress: BluetoothDevice.Address, requestId: Int) {
+					if (requestId == responseReady.await()) {
+						cancellationReceived.complete(Unit)
+						responseSent.await()
+					}
+				}
+
+				override suspend fun interceptOutgoingMethodExecutionEnd(deviceAddress: BluetoothDevice.Address, requestId: Int) {
+					if (requestId == responseReady.await()) responseSent.complete(Unit)
+				}
+			},
+		)
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+		val call = launch { client.delayedEcho("late", 0) }
+		responseReady.await()
+
+		call.cancelAndJoin()
+
+		responseSent.await()
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+		assertThat(lateResponseDelivered.isCompleted).isFalse()
 	}
 
 	@Test

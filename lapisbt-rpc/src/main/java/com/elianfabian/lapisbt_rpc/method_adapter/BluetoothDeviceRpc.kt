@@ -51,6 +51,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -285,12 +286,7 @@ internal class BluetoothDeviceRpc(
 
 		val adapter = getMethodAdapter(method)
 
-		val requestId = generateId()
-
-		_pendingClientMethodByRequestId[requestId] = method
-
 		val result = adapter.functionCall(
-			requestId = requestId,
 			serviceInterface = serviceInterface,
 			method = method,
 			args = args,
@@ -298,6 +294,15 @@ internal class BluetoothDeviceRpc(
 
 		return result
 	}
+
+	fun registerClientRequest(method: Method): Int {
+		val requestId = generateId()
+		_pendingClientMethodByRequestId[requestId] = method
+		return requestId
+	}
+
+	fun retireClientRequest(requestId: Int): Boolean =
+		_pendingClientMethodByRequestId.remove(requestId) != null
 
 	suspend fun sendRequest(
 		requestId: Int,
@@ -388,6 +393,7 @@ internal class BluetoothDeviceRpc(
 
 		interceptor.interceptOutgoingRequest(deviceAddress = deviceAddress, request = interceptedRequest)
 
+		currentCoroutineContext().ensureActive()
 		sendPacket(request, methodMetadataAnnotations)
 
 		logger.verbose(TAG) {
@@ -435,14 +441,21 @@ internal class BluetoothDeviceRpc(
 		sendPacket(LapisRpcPacket.ErrorResponse(requestId, message))
 	}
 
-	suspend fun cancel(
-		requestId: Int,
-	) {
-		logger.verbose(TAG) {
-			"cancel: $requestId"
+	fun notifyClientCancellation(requestId: Int, sending: Job) {
+		sending.cancel()
+		_scope.launch {
+			try {
+				sending.join()
+				interceptor.interceptOutgoingCancellation(deviceAddress = deviceAddress, requestId = requestId)
+				sendPacket(LapisRpcPacket.Cancellation(requestId))
+			}
+			catch (e: CancellationException) {
+				throw e
+			}
+			catch (e: Exception) {
+				logger.error(TAG, e) { "Failed to send cancellation for $requestId" }
+			}
 		}
-		interceptor.interceptOutgoingCancellation(deviceAddress = deviceAddress, requestId = requestId)
-		sendPacket(LapisRpcPacket.Cancellation(requestId))
 	}
 
 	fun setEncryption(encryption: LapisEncryption?) {
@@ -804,7 +817,7 @@ internal class BluetoothDeviceRpc(
 	}
 
 	private suspend fun processResponse(response: LapisRpcPacket.Response) {
-		val method = _pendingClientMethodByRequestId[response.requestId] ?: error("No pending method found for response id: ${response.requestId}")
+		val method = _pendingClientMethodByRequestId[response.requestId] ?: return
 
 		val adapter = getMethodAdapter(method)
 
@@ -868,7 +881,7 @@ internal class BluetoothDeviceRpc(
 
 		val adapter = getMethodAdapter(method)
 
-		interceptor.interceptOutgoingMethodExecutionEnd(deviceAddress = deviceAddress, requestId = completion.requestId)
+		interceptor.interceptIncomingMethodExecutionEnd(deviceAddress = deviceAddress, requestId = completion.requestId)
 
 		adapter.onEnd(requestId = completion.requestId)
 	}

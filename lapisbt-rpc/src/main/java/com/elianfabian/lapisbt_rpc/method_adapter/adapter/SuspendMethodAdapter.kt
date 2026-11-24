@@ -3,7 +3,7 @@ package com.elianfabian.lapisbt_rpc.method_adapter.adapter
 import com.elianfabian.lapisbt.logger.LapisLogger
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.debug
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.error
-import com.elianfabian.lapisbt.logger.LapisLogger.Companion.verbose
+import com.elianfabian.lapisbt_rpc.exception.LapisRemoteException
 import com.elianfabian.lapisbt_rpc.method_adapter.BluetoothDeviceRpc
 import com.elianfabian.lapisbt_rpc.method_adapter.LapisMethodAdapter
 import com.elianfabian.lapisbt_rpc.method_adapter.LapisServerService
@@ -11,6 +11,7 @@ import com.elianfabian.lapisbt_rpc.model.LapisRequest
 import com.elianfabian.lapisbt_rpc.util.getSuspendReturnType
 import com.elianfabian.lapisbt_rpc.util.isSuspend
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -52,7 +53,6 @@ internal class SuspendMethodAdapter(
 	override fun shouldIntercept(method: Method): Boolean = method.isSuspend()
 
 	override fun functionCall(
-		requestId: Int,
 		serviceInterface: Class<*>,
 		method: Method,
 		args: Array<out Any?>?,
@@ -63,9 +63,10 @@ internal class SuspendMethodAdapter(
 
 			val rpcBlock = suspend {
 				suspendCancellableCoroutine { cancellableContinuation ->
+					val requestId = bluetoothDeviceRpc.registerClientRequest(method)
 					_pendingContinuationsByRequestId[requestId] = cancellableContinuation
 
-					_scope.launch {
+					val sending = _scope.launch(start = CoroutineStart.LAZY) {
 						logger.debug(TAG) {
 							"start sendRequest: $requestId"
 						}
@@ -84,7 +85,14 @@ internal class SuspendMethodAdapter(
 							logger.error(TAG, e) {
 								"Error sending request $requestId: ${e.message}"
 							}
+							bluetoothDeviceRpc.retireClientRequest(requestId)
 							_pendingContinuationsByRequestId.remove(requestId)?.resumeWithException(e)
+						}
+					}
+					sending.invokeOnCompletion { cause ->
+						if (cause != null) {
+							bluetoothDeviceRpc.retireClientRequest(requestId)
+							_pendingContinuationsByRequestId.remove(requestId)?.resumeWithException(cause)
 						}
 					}
 
@@ -92,21 +100,12 @@ internal class SuspendMethodAdapter(
 						logger.debug(TAG) {
 							"Request(${_pendingContinuationsByRequestId.size}) $requestId cancelled. Cause: $cause"
 						}
-						_pendingContinuationsByRequestId.remove(requestId)
-
-						if (cause is CancellationException) {
-							_scope.launch {
-								try {
-									bluetoothDeviceRpc.cancel(requestId = requestId)
-								}
-								catch (e: Exception) {
-									logger.error(TAG, e) {
-										"Failed to send cancellation for $requestId"
-									}
-								}
-							}
+						if (_pendingContinuationsByRequestId.remove(requestId, cancellableContinuation) &&
+							bluetoothDeviceRpc.retireClientRequest(requestId)) {
+							bluetoothDeviceRpc.notifyClientCancellation(requestId, sending)
 						}
 					}
+					sending.start()
 				}
 			}
 
@@ -158,7 +157,9 @@ internal class SuspendMethodAdapter(
 		logger.debug(TAG) {
 			"Request $requestId finished"
 		}
-		_pendingContinuationsByRequestId.remove(requestId)
+		_pendingContinuationsByRequestId.remove(requestId)?.resumeWithException(
+			LapisRemoteException("Remote call completed without a result")
+		)
 	}
 
 	override fun onResult(requestId: Int, result: Any?) {
