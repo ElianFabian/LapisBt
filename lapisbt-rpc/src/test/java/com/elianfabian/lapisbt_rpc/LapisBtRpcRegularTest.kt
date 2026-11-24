@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
@@ -164,6 +165,84 @@ class LapisBtRpcRegularTest {
 		val flow = flowOf(1, 2, 3, 4, 5)
 		val result = client.withFlowParam(flow)
 		assertThat(result).isEqualTo(15)
+	}
+
+	@Test
+	fun `a failing flow argument ends the call and leaves the connection usable`() = runTest(timeout = 6.seconds) {
+		setupConnection()
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+		val source = flow {
+			emit(7)
+			error("Test argument producer failed")
+		}
+
+		val failure = runCatching { client.withFlowParam(source) }.exceptionOrNull()
+
+		assertThat(failure).isInstanceOf(LapisRemoteException::class.java)
+		assertThat(failure?.message).contains("Test argument producer failed")
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+	}
+
+	@Test
+	fun `taking one argument value stops the producer when the call ends`() = runTest(timeout = 6.seconds) {
+		setupConnection(peripheralInterceptor = object : LapisInterceptor {
+			override suspend fun interceptOutgoingFlowParameterCancellation(
+				deviceAddress: BluetoothDevice.Address,
+				requestId: Int,
+				flowId: Int,
+				parameterName: String,
+			) {
+				// The terminal packet for the parent call must suffice to stop the producer.
+				awaitCancellation()
+			}
+		})
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+		val producerFinished = CompletableDeferred<Unit>()
+		val source = flow {
+			try {
+				emit(7)
+				awaitCancellation()
+			}
+			finally {
+				producerFinished.complete(Unit)
+			}
+		}
+
+		assertThat(client.firstFlowValue(source)).isEqualTo(7)
+		producerFinished.await()
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+	}
+
+	@Test
+	fun `bidirectional flow arguments keep their own producers and collectors`() = runTest(timeout = 6.seconds) {
+		setupConnection()
+		phoneRpc.registerBluetoothServerService<RegularService>(peripheral.address, RegularServiceImpl())
+		val phoneClient = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+		val peripheralClient = peripheralRpc.getOrCreateBluetoothClientService<RegularService>(phone.address)
+		val phoneProducerStarted = CompletableDeferred<Unit>()
+		val peripheralProducerStarted = CompletableDeferred<Unit>()
+		val releasePeripheralProducer = CompletableDeferred<Unit>()
+
+		val phoneCall = async {
+			phoneClient.withFlowParam(flow {
+				phoneProducerStarted.complete(Unit)
+				peripheralProducerStarted.await()
+				emit(7)
+			})
+		}
+		val peripheralCall = async {
+			peripheralClient.withFlowParam(flow {
+				peripheralProducerStarted.complete(Unit)
+				releasePeripheralProducer.await()
+				emit(11)
+			})
+		}
+		phoneProducerStarted.await()
+		peripheralProducerStarted.await()
+
+		assertThat(phoneCall.await()).isEqualTo(7)
+		releasePeripheralProducer.complete(Unit)
+		assertThat(peripheralCall.await()).isEqualTo(11)
 	}
 
 	@Test
@@ -536,6 +615,9 @@ interface RegularService {
 		flow: Flow<Int>,
 	): Int
 
+	@LapisMethod("firstFlowValue")
+	suspend fun firstFlowValue(@LapisParam("flow") flow: Flow<Int>): Int
+
 	@LapisMethod("withMixedParams")
 	suspend fun withMixedParams(
 		@LapisParam("a")
@@ -599,6 +681,8 @@ class RegularServiceImpl : RegularService {
 	override suspend fun withFlowParam(flow: Flow<Int>): Int {
 		return flow.toList().sum()
 	}
+
+	override suspend fun firstFlowValue(flow: Flow<Int>): Int = flow.first()
 
 	override suspend fun withMixedParams(a: String, flow: Flow<Int>): String {
 		val sum = flow.toList().sum()
