@@ -423,60 +423,24 @@ internal class LapisBtImpl(
 
 		_skipDisconnectionEventForDevices.add(deviceAddress)
 
-		val disconnectedLocally = try {
-			logger.debug(TAG) {
-				"disconnectFromDevice($deviceAddress): verifying connection by writing dummy byte..."
+		try {
+			if (!handleDisconnectedDevice(deviceAddress, clientSocket)) {
+				return false
 			}
-			withContext(Dispatchers.IO) {
-				clientSocket.outputStream.write(0)
-			}
-			logger.debug(TAG) {
-				"disconnectFromDevice($deviceAddress): connection verification successful"
-			}
-			true
-		}
-		catch (e: IOException) {
-			logger.debug(TAG) {
-				"disconnectFromDevice($deviceAddress): verification failed (expected if already disconnected): ${e.message}"
-			}
-			if (e.message.orEmpty().contains("Broken pipe")) {
-				false
-			}
-			else {
-				_skipDisconnectionEventForDevices.remove(deviceAddress)
-				throw e
-			}
-		}
 
-		updateDevices()
-
-		// If we put this skip disconnection event logic inside handleDisconnectedDevice
-		// it doesn't work, probably because of concurrency issues
-		if (!handleDisconnectedDevice(deviceAddress, clientSocket)) {
-			_skipDisconnectionEventForDevices.remove(deviceAddress)
-			return false
-		}
-
-		val disconnectedDevice = getRemoteDeviceInternal(deviceAddress)
-
-		logger.info(TAG) {
-			"Device $deviceAddress disconnected (locally initiated: $disconnectedLocally)"
-		}
-
-		_events.tryEmit(
-			LapisBt.Event.OnDeviceDisconnected(
-				device = disconnectedDevice,
-				disconnectedLocally = disconnectedLocally,
+			val disconnectedDevice = getRemoteDeviceInternal(deviceAddress)
+			logger.info(TAG) { "Device $deviceAddress disconnected locally" }
+			_events.tryEmit(
+				LapisBt.Event.OnDeviceDisconnected(
+					device = disconnectedDevice,
+					disconnectedLocally = true,
+				)
 			)
-		)
-
-		_skipDisconnectionEventForDevices.remove(deviceAddress)
-
-		logger.debug(TAG) {
-			"disconnectFromDevice($deviceAddress) completed"
+			return true
 		}
-
-		return true
+		finally {
+			_skipDisconnectionEventForDevices.remove(deviceAddress)
+		}
 	}
 
 	override suspend fun cancelConnectionAttempt(deviceAddress: BluetoothDevice.Address): Boolean {

@@ -1,9 +1,15 @@
 package com.elianfabian.lapisbt
 
 import com.elianfabian.lapisbt.annotation.InternalBluetoothReflectionApi
+import com.elianfabian.lapisbt.abstraction.LapisBluetoothAdapter
+import com.elianfabian.lapisbt.abstraction.LapisBluetoothDevice
+import com.elianfabian.lapisbt.abstraction.LapisBluetoothSocket
 import com.elianfabian.lapisbt.logger.LapisLogger
+import com.elianfabian.lapisbt.simulated.SimulatedAndroidHelper
 import com.elianfabian.lapisbt.simulated.SimulatedBluetoothConfiguration
 import com.elianfabian.lapisbt.simulated.SimulatedBluetoothEnvironment
+import com.elianfabian.lapisbt.simulated.SimulatedLapisBluetoothAdapter
+import com.elianfabian.lapisbt.simulated.SimulatedLapisBluetoothEvents
 import com.elianfabian.lapisbt.util.AndroidInternalConstants
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +23,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 
@@ -144,6 +151,45 @@ class LapisBtTest {
 		peripheral.lapisBt.connectedDevices.first { it.isEmpty() }
 
 		serverJob.cancel()
+	}
+
+	@Test
+	fun `disconnect does not add bytes to the application stream`() = runTest {
+		val peer = environment.createDevice()
+		val config = SimulatedBluetoothConfiguration()
+		val logger = LapisLogger.Silent
+		val helper = SimulatedAndroidHelper(config, context = null)
+		val events = SimulatedLapisBluetoothEvents(context = null, logger = logger, androidHelper = helper)
+		val baseAdapter = SimulatedLapisBluetoothAdapter(events, config, environment, context = null)
+		val remote = baseAdapter.getRemoteDevice(peer.address.value)
+		val written = ByteArrayOutputStream()
+		val socket = object : LapisBluetoothSocket {
+			override val inputStream = byteArrayOf().inputStream()
+			override val outputStream = written
+			override val remoteDevice = remote
+			override var isConnected = false
+			override fun connect() { isConnected = true }
+			override fun close() { isConnected = false }
+		}
+		val adapter = object : LapisBluetoothAdapter by baseAdapter {
+			override fun getRemoteDevice(address: String) = object : LapisBluetoothDevice by remote {
+				override fun createRfcommSocketToServiceRecord(uuid: UUID) = socket
+			}
+		}
+		val lapisBt = LapisBtImpl(adapter, helper, events, logger)
+		try {
+			val bytes = byteArrayOf(37, 0, 82)
+			assertThat(lapisBt.connectToDevice(peer.address, UUID.randomUUID()))
+				.isInstanceOf(LapisBt.ConnectionResult.ConnectionEstablished::class.java)
+			assertThat(lapisBt.sendData(peer.address) { it.write(bytes) }).isTrue()
+
+			assertThat(lapisBt.disconnectFromDevice(peer.address)).isTrue()
+			assertThat(socket.isConnected).isFalse()
+			assertThat(written.toByteArray()).isEqualTo(bytes)
+		}
+		finally {
+			lapisBt.dispose()
+		}
 	}
 
 	// --- Security Tests ---
