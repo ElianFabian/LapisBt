@@ -93,6 +93,8 @@ public interface LapisBtRpc {
 		 *
 		 * To ensure state consistency, you should maintain a single instance of this interface
 		 * throughout your application's lifecycle.
+		 *
+		 * The default packet processor supports up to 4 MiB of serialized payload per message.
 		 */
 		public fun newInstance(
 			lapisBt: LapisBt,

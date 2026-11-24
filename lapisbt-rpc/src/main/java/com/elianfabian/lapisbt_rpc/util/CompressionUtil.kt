@@ -84,53 +84,29 @@ internal object CompressionUtil {
 	/**
 	 * Decompress deflate compressed data
 	 */
-	fun decompress(compressedData: ByteArray, originalSize: Int): ByteArray? {
+	fun decompress(compressedData: ByteArray, originalSize: Int): ByteArray? =
+		inflate(compressedData, originalSize, raw = true) ?: inflate(compressedData, originalSize, raw = false)
+
+	private fun inflate(compressedData: ByteArray, originalSize: Int, raw: Boolean): ByteArray? {
+		val inflater = Inflater(raw)
 		try {
-			val inflater = Inflater(true) // true = raw deflate, no headers
 			inflater.setInput(compressedData)
-
-			val decompressedBuffer = ByteArray(originalSize)
-			val actualSize = inflater.inflate(decompressedBuffer)
-			inflater.end()
-
-			// Verify decompressed size matches expected
-			return if (actualSize == originalSize) {
-				decompressedBuffer
+			val output = ByteArray(originalSize)
+			var written = 0
+			while (written < output.size && !inflater.finished()) {
+				val count = inflater.inflate(output, written, output.size - written)
+				if (count == 0 && !inflater.finished()) return null
+				written += count
 			}
-			else if (actualSize > 0) {
-				// Handle case where actual size is different
-				decompressedBuffer.copyOfRange(0, actualSize)
-			}
-			else {
-				null
-			}
+			// Confirm the stream ends exactly here, even if the decoder filled the output buffer.
+			if (!inflater.finished() && inflater.inflate(ByteArray(1)) != 0) return null
+			return output.takeIf { written == originalSize && inflater.finished() && inflater.remaining == 0 }
 		}
-		catch (e: Exception) {
-			Log.d("CompressionUtil", "Raw deflate decompression failed: ${e.message}, trying with zlib headers...")
-
-			// Fallback: try with zlib headers in case of mixed usage
-			try {
-				val inflater = Inflater(false) // false = expect zlib headers
-				inflater.setInput(compressedData)
-
-				val decompressedBuffer = ByteArray(originalSize)
-				val actualSize = inflater.inflate(decompressedBuffer)
-				inflater.end()
-
-				return if (actualSize == originalSize) {
-					decompressedBuffer
-				}
-				else if (actualSize > 0) {
-					decompressedBuffer.copyOfRange(0, actualSize)
-				}
-				else {
-					null
-				}
-			}
-			catch (fallbackException: Exception) {
-				Log.e("CompressionUtil", "Both raw deflate and zlib decompression failed: ${fallbackException.message}")
-				return null
-			}
+		catch (_: java.util.zip.DataFormatException) {
+			return null
+		}
+		finally {
+			inflater.end()
 		}
 	}
 

@@ -2,6 +2,7 @@ package com.elianfabian.lapisbt_rpc
 
 import com.elianfabian.lapisbt.logger.LapisLogger
 import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.BLUETOOTH_PACKET_LENGTH
+import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.FIRST_FRAGMENT_METADATA_SIZE
 import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.FIRST_FRAGMENT_PAYLOAD_CAPACITY
 import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.FRAGMENT_PAYLOAD_CAPACITY
 import com.elianfabian.lapisbt_rpc.model.CompleteBluetoothPacket
@@ -14,9 +15,114 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import kotlin.random.Random
 
 class LapisPacketProcessorTest {
+
+	@Test
+	fun `receive rejects a payload declaring more than the decompression limit`() = runBlocking {
+		assertRejected(firstFrame(id = 1, fragments = 0, originalSize = 4 * 1024 * 1024 + 1, actualSize = 1, compressed = true),
+			message = "Invalid original payload size")
+	}
+
+	@Test
+	fun `receive rejects a fragment count that contradicts the payload length`() = runBlocking {
+		assertRejected(firstFrame(id = 1, fragments = 0, originalSize = 300, actualSize = 300),
+			message = "Invalid continuation count")
+	}
+
+	@Test
+	fun `receive rejects too many unfinished packets`() = runBlocking {
+		val frames = ByteArrayOutputStream()
+		for (id in 1..17) {
+			frames.write(firstFrame(id, fragments = 1, originalSize = 300, actualSize = 300))
+		}
+		assertRejected(frames.toByteArray(), message = "Too many incomplete packets")
+	}
+
+	@Test
+	fun `receive bounds the bytes reserved for incomplete packets`() = runBlocking {
+		val payloadSize = 3 * 1024 * 1024
+		val fragments = (payloadSize - FIRST_FRAGMENT_PAYLOAD_CAPACITY + FRAGMENT_PAYLOAD_CAPACITY - 1) / FRAGMENT_PAYLOAD_CAPACITY
+		val frames = ByteArrayOutputStream()
+		for (id in 1..3) {
+			frames.write(firstFrame(id, fragments, payloadSize, payloadSize))
+		}
+		assertRejected(frames.toByteArray(), message = "Incomplete packets exceed the byte budget")
+	}
+
+	@Test
+	fun `compressed data must match the advertised output size exactly`() {
+		val payload = ByteArray(1_024) { 42 }
+		val compressed = checkNotNull(CompressionUtil.compress(payload))
+		assertThat(CompressionUtil.decompress(compressed, payload.size)).isEqualTo(payload)
+		assertThat(CompressionUtil.decompress(compressed, payload.size - 1)).isNull()
+		assertThat(CompressionUtil.decompress(compressed, payload.size + 1)).isNull()
+	}
+
+	@Test
+	fun `receive rejects a continuation that skips an earlier fragment`() = runBlocking {
+		val first = firstFrame(id = 1, fragments = 2, originalSize = 500, actualSize = 500)
+		val last = ByteBuffer.allocate(BLUETOOTH_PACKET_LENGTH).putInt(1).putInt(1).array()
+		assertRejected(first + last, message = "Unexpected continuation index")
+	}
+
+	@Test
+	fun `receive assembles interleaved packets in completion order`() = runBlocking {
+		val receiver = DefaultLapisPacketProcessor(LapisLogger.Silent)
+		val payloadSize = FIRST_FRAGMENT_PAYLOAD_CAPACITY + 1
+		val frames = ByteArrayOutputStream().apply {
+			for (id in 1..2) {
+				write(firstFrame(id, 1, payloadSize, payloadSize).apply {
+					fill(id.toByte(), fromIndex = FIRST_FRAGMENT_METADATA_SIZE)
+				})
+			}
+			for (id in 2 downTo 1) {
+				write(ByteBuffer.allocate(BLUETOOTH_PACKET_LENGTH).putInt(id).putInt(0).put(id.toByte()).array())
+			}
+		}
+		try {
+			withTimeout(1_000) {
+				val reading = launch { receiver.receiveData(frames.toByteArray().inputStream()) }
+				for (id in 2 downTo 1) {
+					val packet = receiver.remoteCompletePackets.receive()
+					assertThat(packet.packetId).isEqualTo(id)
+					assertThat(packet.payloadStream.readBytes()).isEqualTo(ByteArray(payloadSize) { id.toByte() })
+				}
+				reading.join()
+			}
+		}
+		finally {
+			receiver.dispose()
+		}
+	}
+
+	private fun firstFrame(id: Int, fragments: Int, originalSize: Int, actualSize: Int, compressed: Boolean = false): ByteArray =
+		ByteBuffer.allocate(BLUETOOTH_PACKET_LENGTH)
+			.putInt(id)
+			.put(CompleteBluetoothPacket.Type.Response.byteValue)
+			.putInt(fragments)
+			.put((if (compressed) 1 else 0).toByte())
+			.put(0.toByte())
+			.putInt(originalSize)
+			.putInt(actualSize)
+			.array()
+
+	private suspend fun assertRejected(frames: ByteArray, message: String) {
+		val receiver = DefaultLapisPacketProcessor(LapisLogger.Silent)
+		try {
+			withTimeout(1_000) {
+				receiver.receiveData(frames.inputStream())
+				val result = receiver.remoteCompletePackets.receiveCatching()
+				assertThat(result.isClosed).isTrue()
+				assertThat(result.exceptionOrNull()).hasMessageThat().contains(message)
+			}
+		}
+		finally {
+			receiver.dispose()
+		}
+	}
 
 	@Test
 	fun `round trip excludes padding from a partial continuation frame`() = runBlocking {
@@ -46,14 +152,26 @@ class LapisPacketProcessorTest {
 		assertRoundTrip(ByteArray(1_024) { 42 }, frameCount = 1, compressed = true)
 	}
 
+	@Test
+	fun `round trip preserves empty payloads and encrypted multipart payloads`() = runBlocking {
+		assertRoundTrip(0, frameCount = 1)
+		val cipher = LapisEncryption.aesGcm(ByteArray(16))
+		assertRoundTrip(ByteArray(300) { it.toByte() }, frameCount = 2, compressed = false, cipher = cipher)
+	}
+
 	private suspend fun assertRoundTrip(payloadSize: Int, frameCount: Int) {
 		// High byte diversity keeps compression from changing the frame boundaries.
 		assertRoundTrip(ByteArray(payloadSize) { it.toByte() }, frameCount, compressed = false)
 	}
 
-	private suspend fun assertRoundTrip(payload: ByteArray, frameCount: Int, compressed: Boolean) = withTimeout(5_000) {
-		val sender = DefaultLapisPacketProcessor(LapisLogger.Silent)
-		val receiver = DefaultLapisPacketProcessor(LapisLogger.Silent)
+	private suspend fun assertRoundTrip(
+		payload: ByteArray,
+		frameCount: Int,
+		compressed: Boolean,
+		cipher: LapisEncryption? = null,
+	) = withTimeout(5_000) {
+		val sender = DefaultLapisPacketProcessor(LapisLogger.Silent).apply { encryption = cipher }
+		val receiver = DefaultLapisPacketProcessor(LapisLogger.Silent).apply { encryption = cipher }
 		val type = CompleteBluetoothPacket.Type.Response
 		val written = CompletableDeferred<ByteArray>()
 		val output = object : ByteArrayOutputStream() {

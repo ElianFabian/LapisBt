@@ -19,6 +19,7 @@ import com.elianfabian.lapisbt_rpc.LapisPacketProcessor
 import com.elianfabian.lapisbt_rpc.LapisRequestInfo
 import com.elianfabian.lapisbt_rpc.LapisRequestInfoContext
 import com.elianfabian.lapisbt_rpc.LapisSerializationStrategy
+import com.elianfabian.lapisbt_rpc.RpcPacketFormatException
 import com.elianfabian.lapisbt_rpc.annotation.LapisMetadata
 import com.elianfabian.lapisbt_rpc.annotation.LapisMethod
 import com.elianfabian.lapisbt_rpc.annotation.LapisParam
@@ -227,7 +228,7 @@ internal class BluetoothDeviceRpc(
 					"Error in remoteCompletePackets loop($isActive): $lastRequestId"
 				}
 				internalAllRequestsFailed(e)
-				if (e is LapisEncryptionException || e is LapisHandshakeException) {
+				if (e is LapisEncryptionException || e is LapisHandshakeException || e is RpcPacketFormatException) {
 					lapisBt.disconnectFromDevice(deviceAddress)
 				}
 			}
