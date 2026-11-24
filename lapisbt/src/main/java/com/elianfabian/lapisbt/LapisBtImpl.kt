@@ -122,18 +122,12 @@ internal class LapisBtImpl(
 	override val state = _bluetoothState.asStateFlow()
 
 	private val _isScanning = MutableStateFlow(
-		if (androidHelper.isBluetoothScanGranted()) {
-			lapisAdapter.isDiscovering
-		}
-		else false
+		readScanState(false) { lapisAdapter.isDiscovering }
 	)
 	override val isScanning = _isScanning.asStateFlow()
 
 	private val _scanMode = MutableStateFlow(
-		if (androidHelper.isBluetoothConnectGranted()) {
-			convertToScanMode(lapisAdapter.scanMode)
-		}
-		else LapisBt.ScanMode.None
+		readScanState(LapisBt.ScanMode.None) { convertToScanMode(lapisAdapter.scanMode) }
 	)
 	override val scanMode = _scanMode.asStateFlow()
 
@@ -226,10 +220,6 @@ internal class LapisBtImpl(
 		if (!lapisAdapter.isEnabled) {
 			return LapisBt.ScanResult.BluetoothDisabled
 		}
-		if (lapisAdapter.isDiscovering) {
-			return LapisBt.ScanResult.ScanAlreadyInProgress
-		}
-
 		val apiLevel = androidHelper.getApiLevel()
 
 		when {
@@ -254,6 +244,9 @@ internal class LapisBtImpl(
 		}
 
 		try {
+			if (lapisAdapter.isDiscovering) {
+				return LapisBt.ScanResult.ScanAlreadyInProgress
+			}
 			if (!lapisAdapter.startDiscovery()) {
 				// On most devices location is required to scan, but others like Realme 6 API 30 don't require it
 				if (apiLevel in 23..30 && !androidHelper.isLocationEnabled()) {
@@ -265,9 +258,9 @@ internal class LapisBtImpl(
 			}
 		}
 		catch (e: SecurityException) {
-			logger.error(TAG, e) { "startScan(): SecurityException triggered during startDiscovery." }
-
-			return LapisBt.ScanResult.UnknownError
+			logger.error(TAG, e) { "startScan(): Bluetooth discovery permission denied" }
+			_isScanning.value = false
+			return if (apiLevel >= 31) LapisBt.ScanResult.MissingBluetoothScanPermission else LapisBt.ScanResult.UnknownError
 		}
 
 		updateDevices()
@@ -282,32 +275,33 @@ internal class LapisBtImpl(
 
 		logger.info(TAG) { "stopScan(): Stopping discovery..." }
 
-		// Fast-path: If Bluetooth is disabled or not supported, it's already stopped.
-		if (!androidHelper.isBluetoothClassicSupported() || !lapisAdapter.isEnabled) {
+		if (!androidHelper.isBluetoothClassicSupported() || !lapisAdapter.isEnabled || !androidHelper.isBluetoothScanGranted()) {
+			_isScanning.value = false
 			return false
 		}
 
-		// Optimization: If it's not even discovering, consider it a success.
-		if (!lapisAdapter.isDiscovering) {
-			return true
-		}
-
-		// Strict Permission Check (Only required for API 31+)
-		if (!androidHelper.isBluetoothScanGranted()) {
-			return false
-		}
-
-		// Execution with defensive try-catch
 		try {
-			if (lapisAdapter.cancelDiscovery()) {
+			if (!lapisAdapter.isDiscovering || lapisAdapter.cancelDiscovery()) {
 				_isScanning.value = false
 				return true
 			}
 			return false
 		}
 		catch (e: SecurityException) {
-			logger.error(TAG, e) { "stopScan(): SecurityException triggered during cancelDiscovery." }
+			logger.error(TAG, e) { "stopScan(): Bluetooth discovery permission denied" }
+			_isScanning.value = false
 			return false
+		}
+	}
+
+	private inline fun <T> readScanState(fallback: T, read: () -> T): T {
+		if (!androidHelper.isBluetoothScanGranted()) return fallback
+		return try {
+			read()
+		}
+		catch (e: SecurityException) {
+			logger.debug(TAG) { "Bluetooth scan state unavailable: ${e.message}" }
+			fallback
 		}
 	}
 
@@ -1044,7 +1038,7 @@ internal class LapisBtImpl(
 				logger.info(TAG) {
 					"Bluetooth discovery state changed: isScanning=$isDiscovering"
 				}
-				_isScanning.value = isDiscovering
+				_isScanning.value = isDiscovering && androidHelper.isBluetoothScanGranted()
 			}
 		}
 		_scope.launch {
@@ -1052,7 +1046,7 @@ internal class LapisBtImpl(
 				logger.debug(TAG) {
 					"Bluetooth scan mode changed: $scanMode"
 				}
-				_scanMode.value = convertToScanMode(scanMode)
+				_scanMode.value = readScanState(LapisBt.ScanMode.None) { convertToScanMode(scanMode) }
 			}
 		}
 		_scope.launch {
@@ -1204,9 +1198,11 @@ internal class LapisBtImpl(
 				if (isBluetoothConnectPermissionGranted) {
 					_bluetoothDeviceName.value = lapisAdapter.name
 				}
-				if (isBluetoothScanPermissionGranted) {
-					_scanMode.value = convertToScanMode(lapisAdapter.scanMode)
+				_isScanning.value = isBluetoothOn && isBluetoothScanPermissionGranted && readScanState(false) { lapisAdapter.isDiscovering }
+				_scanMode.value = if (isBluetoothOn && isBluetoothScanPermissionGranted) {
+					readScanState(LapisBt.ScanMode.None) { convertToScanMode(lapisAdapter.scanMode) }
 				}
+				else LapisBt.ScanMode.None
 			}.collect()
 		}
 	}

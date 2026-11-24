@@ -356,10 +356,50 @@ class LapisBtTest {
 		device.setPermissions(connect = false, scan = false)
 
 		// LapisBtImpl.startScan returns a failure result if scan permission is not granted
-		assertThat(device.lapisBt.startScan()).isNotEqualTo(LapisBt.ScanResult.Success)
+		assertThat(device.lapisBt.startScan()).isEqualTo(LapisBt.ScanResult.MissingBluetoothScanPermission)
+		assertThat(device.lapisBt.stopScan()).isFalse()
 
 		device.setPermissions(connect = true, scan = true)
 		assertThat(device.lapisBt.startScan()).isEqualTo(LapisBt.ScanResult.Success)
+		device.setPermissions(connect = true, scan = false)
+		runCurrent()
+		assertThat(device.lapisBt.isScanning.value).isFalse()
+		assertThat(device.lapisBt.scanMode.value).isEqualTo(LapisBt.ScanMode.None)
+	}
+
+	@Test
+	fun `initializing with connect permission only does not read scan state`() = runTest {
+		val device = environment.createDevice(config = SimulatedBluetoothConfiguration(isBluetoothScanGranted = false))
+		assertThat(device.lapisBt.isScanning.value).isFalse()
+		assertThat(device.lapisBt.scanMode.value).isEqualTo(LapisBt.ScanMode.None)
+		assertThat(device.lapisBt.startScan()).isEqualTo(LapisBt.ScanResult.MissingBluetoothScanPermission)
+	}
+
+	@Test
+	fun `scan operations handle platform permission revocation during the getter`() = runTest {
+		val logger = LapisLogger.Silent
+		val config = SimulatedBluetoothConfiguration()
+		val helper = SimulatedAndroidHelper(config, context = null)
+		val events = SimulatedLapisBluetoothEvents(context = null, logger = logger, androidHelper = helper)
+		val baseAdapter = SimulatedLapisBluetoothAdapter(events, config, environment, context = null)
+		var revoked = false
+		val adapter = object : LapisBluetoothAdapter by baseAdapter {
+			override val isDiscovering: Boolean
+				get() {
+					if (revoked) throw SecurityException("Permission revoked after discovery permission check")
+					return baseAdapter.isDiscovering
+				}
+		}
+		val lapisBt = LapisBtImpl(adapter, helper, events, logger)
+		try {
+			revoked = true
+			assertThat(lapisBt.startScan()).isEqualTo(LapisBt.ScanResult.MissingBluetoothScanPermission)
+			assertThat(lapisBt.stopScan()).isFalse()
+			assertThat(lapisBt.isScanning.value).isFalse()
+		}
+		finally {
+			lapisBt.dispose()
+		}
 	}
 
 	@Test

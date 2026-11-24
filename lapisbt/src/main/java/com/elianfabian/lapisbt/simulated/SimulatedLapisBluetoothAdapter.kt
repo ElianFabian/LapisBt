@@ -43,10 +43,23 @@ internal class SimulatedLapisBluetoothAdapter(
 		}
 
 	private var _isDiscovering: Boolean = false
-	override val isDiscovering: Boolean get() = _realAdapter?.isDiscovering ?: _isDiscovering
+	override val isDiscovering: Boolean
+		get() {
+			checkScanPermission()
+			return _realAdapter?.isDiscovering ?: _isDiscovering
+		}
 
 	override val scanMode: Int
-		get() = _realAdapter?.scanMode ?: config.scanMode
+		get() {
+			checkScanPermission()
+			return _realAdapter?.scanMode ?: config.scanMode
+		}
+
+	private fun checkScanPermission() {
+		if (_realAdapter == null && config.apiLevel >= 31 && !config.isBluetoothScanGranted) {
+			throw SecurityException("BLUETOOTH_SCAN is required")
+		}
+	}
 
 	override fun setName(name: String): Boolean {
 		if (_realAdapter != null) {
@@ -60,10 +73,8 @@ internal class SimulatedLapisBluetoothAdapter(
 	}
 
 	override fun startDiscovery(): Boolean {
+		checkScanPermission()
 		if (!isEnabled) {
-			return false
-		}
-		if (!config.isBluetoothScanGranted) {
 			return false
 		}
 		if (config.needsLocationForScan && !config.isLocationEnabled) {
@@ -81,6 +92,7 @@ internal class SimulatedLapisBluetoothAdapter(
 	}
 
 	override fun cancelDiscovery(): Boolean {
+		checkScanPermission()
 		_isDiscovering = false
 		bluetoothEvents.emitDiscovering(false)
 		return true
