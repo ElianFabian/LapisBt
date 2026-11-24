@@ -338,6 +338,27 @@ class LapisBtTest {
 		assertThat(result).isInstanceOf(LapisBt.ConnectionResult.CouldNotConnect::class.java)
 	}
 
+	@Test
+	fun `failed outbound connection leaves a local listener for the same service registered`() = runTest {
+		val local = environment.createDevice()
+		val peer = environment.createDevice()
+		val serviceUuid = UUID.randomUUID()
+		local.config.connectionResult = SimulatedBluetoothConfiguration.ConnectionResult.CouldNotConnect
+		try {
+			val listener = launch { local.lapisBt.startBluetoothServer("Local listener", serviceUuid) }
+			local.lapisBt.activeBluetoothServersUuids.first { serviceUuid in it }
+
+			assertThat(local.lapisBt.connectToDevice(peer.address, serviceUuid))
+				.isEqualTo(LapisBt.ConnectionResult.CouldNotConnect)
+			assertThat(local.lapisBt.stopBluetoothServer(serviceUuid)).isTrue()
+			listener.join()
+			assertThat(local.lapisBt.cancelConnectionAttempt(peer.address)).isFalse()
+		}
+		finally {
+			environment.dispose()
+		}
+	}
+
 	// --- Lifecycle Tests ---
 
 	@Test

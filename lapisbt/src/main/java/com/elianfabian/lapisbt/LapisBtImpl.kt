@@ -1412,13 +1412,17 @@ internal class LapisBtImpl(
 		}
 
 		if (!isConnectionSuccessFull) {
-			_bluetoothServerSocketByServiceUuid.remove(serviceUuid)
-
-			updateDeviceInAllLists(deviceAddress) { device ->
-				device.copy(connectionState = BluetoothDevice.ConnectionState.Disconnected)
+			if (_clientSocketByAddress.remove(deviceAddress, clientSocket)) {
+				try {
+					clientSocket.close()
+				}
+				catch (e: IOException) {
+					logger.error(TAG, e) { "Failed to close unsuccessful connection to $deviceAddress" }
+				}
+				updateDeviceInAllLists(deviceAddress) { device ->
+					device.copy(connectionState = BluetoothDevice.ConnectionState.Disconnected)
+				}
 			}
-
-			_skipDisconnectionEventForDevices.add(deviceAddress)
 
 			return LapisBt.ConnectionResult.CouldNotConnect
 		}
@@ -1544,8 +1548,6 @@ internal class LapisBtImpl(
 					}
 				}
 
-				// If we reached this point, all allowed attempts failed
-				close()
 				logger.warning(TAG) { "tryConnect failed after $totalAttempts attempts" }
 				return@withContext false
 			}
