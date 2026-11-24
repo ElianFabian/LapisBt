@@ -205,11 +205,12 @@ internal class DefaultLapisPacketProcessor(
 		}
 		//checkIsNotDisposed()
 
-		val compressed = CompressionUtil.shouldCompress(payload)
-		var actualPayload = if (compressed) {
-			CompressionUtil.compress(payload)!!
+		val compressedPayload = if (CompressionUtil.shouldCompress(payload)) {
+			CompressionUtil.compress(payload)
 		}
-		else payload
+		else null
+		val compressed = compressedPayload != null
+		var actualPayload = compressedPayload ?: payload
 
 		val packetId = generateId()
 
