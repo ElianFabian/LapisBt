@@ -11,13 +11,16 @@ import com.elianfabian.lapisbt_rpc.annotation.LapisRpc
 import com.elianfabian.lapisbt_rpc.exception.LapisHandshakeException
 import com.elianfabian.lapisbt_rpc.util.LapisKeyExchange
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -155,6 +158,45 @@ class LapisBtRpcEncryptionTest {
 	}
 
 	@Test
+	fun `server requiring automatic encryption rejects plaintext before invoking a handler`() = runTest(timeout = 8.seconds) {
+		val environment = LapisBt.newSimulatedBluetoothEnvironment(createLogger = { LapisLogger.Silent })
+		val phone = environment.createDevice()
+		val peripheral = environment.createDevice()
+		val phoneRpc = LapisBtRpc.newInstance(phone.lapisBt, logger = LapisLogger.Silent)
+		val peripheralRpc = LapisBtRpc.newInstance(peripheral.lapisBt, logger = LapisLogger.Silent)
+		val invoked = CompletableDeferred<Unit>()
+		try {
+			peripheralRpc.setEncryption(phone.address, LapisEncryption.automatic())
+			peripheralRpc.registerBluetoothServerService<SecureService>(phone.address, object : SecureService by SecureServiceImpl() {
+				override suspend fun echo(message: String): String {
+					invoked.complete(Unit)
+					return message
+				}
+			})
+			backgroundScope.launch {
+				peripheral.lapisBt.startBluetoothServerWithoutPairing("SecureService", serviceUuid)
+			}
+			peripheral.lapisBt.activeBluetoothServersUuids.first { serviceUuid in it }
+			assertThat(phone.lapisBt.connectToDeviceWithoutPairing(peripheral.address, serviceUuid))
+				.isInstanceOf(LapisBt.ConnectionResult.ConnectionEstablished::class.java)
+			val client = phoneRpc.getOrCreateBluetoothClientService<SecureService>(peripheral.address)
+
+			val call = async { runCatching { client.echo("plaintext") } }
+			val rejected = select<Boolean> {
+				invoked.onAwait { false }
+				call.onAwait { it.isFailure }
+			}
+			assertThat(rejected).isTrue()
+			assertThat(invoked.isCompleted).isFalse()
+		}
+		finally {
+			phoneRpc.dispose()
+			peripheralRpc.dispose()
+			environment.dispose()
+		}
+	}
+
+	@Test
 	fun `rpc works after manual handshake key exchange`() = runTest(timeout = 15.seconds) {
 		val environment = LapisBt.newSimulatedBluetoothEnvironment()
 		val phone = environment.createDevice()
@@ -226,13 +268,15 @@ class LapisBtRpcEncryptionTest {
 
 		val client = phoneRpc.getOrCreateBluetoothClientService<SecureService>(peripheral.address)
 
-		try {
-			client.echo("timeout")
-			throw AssertionError("Should have timed out")
+		val pendingCalls = List(2) {
+			async { runCatching { client.echo("timeout") }.exceptionOrNull() }
 		}
-		catch (e: LapisHandshakeException) {
-			// Expected
+		for (call in pendingCalls) {
+			assertThat(call.await()).isInstanceOf(LapisHandshakeException::class.java)
 		}
+
+		val retryFailure = runCatching { client.echo("after timeout") }.exceptionOrNull()
+		assertThat(retryFailure).isInstanceOf(LapisHandshakeException::class.java)
 
 		serverJob.cancel()
 		phoneRpc.dispose()

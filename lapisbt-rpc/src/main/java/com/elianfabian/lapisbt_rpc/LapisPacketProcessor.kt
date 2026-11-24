@@ -115,9 +115,13 @@ internal class DefaultLapisPacketProcessor(
 
 	private val _nextPacketId = AtomicInteger(0)
 
+	@Volatile
 	override var encryption: LapisEncryption? = null
 
-	private val _encryptionRequired: Boolean get() = encryption != null
+	@Volatile
+	internal var awaitNegotiatedEncryption: (suspend () -> LapisEncryption)? = null
+
+	private val _encryptionRequired: Boolean get() = encryption != null || awaitNegotiatedEncryption != null
 
 	@Volatile
 	private var _isDisposed = false
@@ -214,11 +218,14 @@ internal class DefaultLapisPacketProcessor(
 
 		val packetId = generateId()
 
-		val encrypted = encryption != null && (type != CompleteBluetoothPacket.Type.Handshake.byteValue)
-		if (encrypted) {
+		val cipher = if (type == CompleteBluetoothPacket.Type.Handshake.byteValue) null else {
+			encryption ?: awaitNegotiatedEncryption?.invoke()
+		}
+		val encrypted = cipher != null
+		if (cipher != null) {
 			actualPayload = try {
 				val associatedData = createAssociatedData(packetId, type)
-				encryption!!.encrypt(actualPayload, associatedData)
+				cipher.encrypt(actualPayload, associatedData)
 			}
 			catch (e: GeneralSecurityException) {
 				throw LapisEncryptionException("Failed to encrypt packet payload", e)
@@ -377,7 +384,7 @@ internal class DefaultLapisPacketProcessor(
 
 								val packetType = CompleteBluetoothPacket.Type.fromByte(packet.type)
 								if (packet.encrypted) {
-									val enc = encryption ?: run {
+									val enc = encryption ?: awaitNegotiatedEncryption?.invoke() ?: run {
 										val ex = LapisEncryptionException("Received encrypted packet but no encryption is set")
 										_remoteCompletePacketChannel.close(ex)
 										throw ex
@@ -450,7 +457,7 @@ internal class DefaultLapisPacketProcessor(
 
 								val packetType = CompleteBluetoothPacket.Type.fromByte(firstPacket.type)
 								if (firstPacket.encrypted) {
-									val enc = encryption ?: run {
+									val enc = encryption ?: awaitNegotiatedEncryption?.invoke() ?: run {
 										val ex = LapisEncryptionException("Received encrypted packet but no encryption is set")
 										_remoteCompletePacketChannel.close(ex)
 										throw ex

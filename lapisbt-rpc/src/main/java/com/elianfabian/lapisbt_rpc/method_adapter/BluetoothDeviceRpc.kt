@@ -10,6 +10,7 @@ import com.elianfabian.lapisbt.logger.LapisLogger.Companion.verbose
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.warning
 import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.lapisbt_rpc.AutomaticEncryptionMarker
+import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor
 import com.elianfabian.lapisbt_rpc.LapisBtRpc
 import com.elianfabian.lapisbt_rpc.LapisEncryption
 import com.elianfabian.lapisbt_rpc.LapisInterceptor
@@ -23,6 +24,7 @@ import com.elianfabian.lapisbt_rpc.annotation.LapisMethod
 import com.elianfabian.lapisbt_rpc.annotation.LapisParam
 import com.elianfabian.lapisbt_rpc.annotation.LapisRpc
 import com.elianfabian.lapisbt_rpc.exception.DeviceNotConnectedException
+import com.elianfabian.lapisbt_rpc.exception.LapisEncryptionException
 import com.elianfabian.lapisbt_rpc.exception.LapisHandshakeException
 import com.elianfabian.lapisbt_rpc.exception.LapisRemoteException
 import com.elianfabian.lapisbt_rpc.exception.LocalException
@@ -35,7 +37,6 @@ import com.elianfabian.lapisbt_rpc.model.LapisResponse
 import com.elianfabian.lapisbt_rpc.model.LapisRpcPacket
 import com.elianfabian.lapisbt_rpc.serializer.LapisPacketSerializer
 import com.elianfabian.lapisbt_rpc.serializer.LapisSerializer
-import com.elianfabian.lapisbt_rpc.util.HkdfUtil
 import com.elianfabian.lapisbt_rpc.util.LapisKeyExchange
 import com.elianfabian.lapisbt_rpc.util.extractFirstGenericArgument
 import com.elianfabian.lapisbt_rpc.util.invokeSuspend
@@ -67,11 +68,10 @@ import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.lang.reflect.Method
-import java.security.KeyPair
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -101,10 +101,16 @@ internal class BluetoothDeviceRpc(
 	private val _flowEnd = Any()
 	private val _nextId = AtomicInteger(0)
 
-	private var _encryptionMarker: AutomaticEncryptionMarker? = null
-	private var _handshakeReady: CompletableDeferred<Unit>? = null
+	private val _handshakeLock = Any()
+	@Volatile
+	private var _handshake: Handshake? = null
 
-	private var _handshakeKeyPair: KeyPair? = null
+	private class Handshake(val marker: AutomaticEncryptionMarker) {
+		val started = AtomicBoolean()
+		val sent = CompletableDeferred<Unit>()
+		val ready = CompletableDeferred<LapisEncryption>()
+		val keyPair by lazy { marker.keyPair ?: LapisKeyExchange.generateKeyPair() }
+	}
 
 	private val _returnTypeAdapters = listOf(
 		SuspendMethodAdapter(
@@ -207,6 +213,9 @@ internal class BluetoothDeviceRpc(
 						"$deviceAddress: Received complete packet with id ${completePacket.packetId}, type: ${completePacket.type}"
 					}
 					ensureActive()
+					if (_handshake != null && packetProcessor.encryption == null && completePacket.type != CompleteBluetoothPacket.Type.Handshake) {
+						throw LapisEncryptionException("Received application data before the encryption handshake completed")
+					}
 					val packet = LapisPacketSerializer.deserialize(completePacket.type, completePacket.payloadStream)
 					processPacket(packet)
 				}
@@ -218,17 +227,15 @@ internal class BluetoothDeviceRpc(
 					"Error in remoteCompletePackets loop($isActive): $lastRequestId"
 				}
 				internalAllRequestsFailed(e)
+				if (e is LapisEncryptionException || e is LapisHandshakeException) {
+					lapisBt.disconnectFromDevice(deviceAddress)
+				}
 			}
 		}
 	}
 
 	private suspend fun internalAllRequestsFailed(throwable: Throwable) {
-		_encryptionMarker = null
-		// We signal the client that something was wrong so they don't wait forever
-		sendErrorMessage(0, throwable.message ?: "Unknown error")
-		// I'm not sure we have to complete it exceptionally, it will make a test to fail
-		//_handshakeReady?.completeExceptionally(throwable)
-		_handshakeReady = null
+		synchronized(_handshakeLock) { _handshake?.ready?.completeExceptionally(throwable) }
 		_returnTypeAdapters.forEach { it.onAllRequestsFailed(throwable) }
 	}
 
@@ -442,169 +449,106 @@ internal class BluetoothDeviceRpc(
 	}
 
 	fun setEncryption(encryption: LapisEncryption?) {
-		if (encryption is AutomaticEncryptionMarker) {
-			_encryptionMarker = encryption
-			_handshakeKeyPair = encryption.keyPair
-			_handshakeReady = null // Reset handshake if encryption is set again
-		}
-		else {
-			_encryptionMarker = null
-			packetProcessor.encryption = encryption
-			_handshakeReady = CompletableDeferred(Unit) // Already ready if manual encryption
-		}
-	}
-
-
-	private suspend fun ensureEncryptionReady() {
-		val ready = _handshakeReady
-		if (ready == null || !ready.isCompleted) {
-			if (ready == null) {
-				val deferred = CompletableDeferred<Unit>()
-				_handshakeReady = deferred
-
-				_scope.launch {
-					try {
-						withTimeout(config.handshakeTimeout) {
-							startHandshake()
-							deferred.await()
-						}
-					}
-					catch (e: TimeoutCancellationException) {
-						logger.error(TAG, e) {
-							"Handshake timed out"
-						}
-						val handshakeEx = LapisHandshakeException("Encryption handshake timed out", e)
-						internalAllRequestsFailed(handshakeEx)
-					}
-					catch (e: Exception) {
-						logger.error(TAG, e) {
-							"Handshake failed"
-						}
-						val handshakeEx = e as? LapisHandshakeException ?: LapisHandshakeException("Encryption handshake failed", e)
-						internalAllRequestsFailed(handshakeEx)
-					}
+		synchronized(_handshakeLock) {
+			val previous = _handshake
+			if (encryption is AutomaticEncryptionMarker) {
+				val handshake = Handshake(encryption)
+				(packetProcessor as? DefaultLapisPacketProcessor)?.awaitNegotiatedEncryption = {
+					withTimeoutOrNull(config.handshakeTimeout) { handshake.ready.await() }
+						?: throw LapisEncryptionException("Received encrypted data without negotiating a session key")
 				}
-				deferred.await()
+				packetProcessor.encryption = null
+				_handshake = handshake
 			}
 			else {
-				ready.await()
+				packetProcessor.encryption = encryption
+				_handshake = null
+				(packetProcessor as? DefaultLapisPacketProcessor)?.awaitNegotiatedEncryption = null
 			}
+			if (previous != null) failHandshake(previous, LapisHandshakeException("Encryption settings changed"))
 		}
 	}
 
-	private suspend fun startHandshake() {
-		val keyPair = try {
-			_handshakeKeyPair ?: LapisKeyExchange.generateKeyPair()
-		}
-		catch (e: Exception) {
-			logger.error(TAG, e) {
-				"Failed to generate key pair"
-			}
-			throw LapisHandshakeException("Failed to initiate handshake", e)
-		}
-
-		_handshakeKeyPair = keyPair
-
-		val handshakePacket = LapisRpcPacket.Handshake(
-			requestId = generateId(),
-			publicKey = keyPair.public.encoded,
-		)
-
-		logger.debug(TAG) {
-			"$deviceAddress: Initiating handshake..."
-		}
-		sendPacket(handshakePacket)
-	}
-
-	private fun processHandshake(packet: LapisRpcPacket.Handshake) {
-		_scope.launch {
-			try {
-				val marker = _encryptionMarker
-				if (marker == null) {
-					logger.warning(TAG) {
-						"Received handshake packet but no automatic encryption is configured"
-					}
-					return@launch
-				}
-
-				marker.pinnedPublicKeyHash?.let { pinnedHash ->
-					val actualHash = MessageDigest.getInstance("SHA-256").digest(packet.publicKey)
-					if (!actualHash.contentEquals(pinnedHash)) {
-						logger.error(TAG) {
-							"$deviceAddress: Handshake failed - Remote public key hash mismatch!"
-						}
-						val ex = LapisHandshakeException("Pinned public key verification failed")
-
-						val ready = _handshakeReady
-						ready?.completeExceptionally(ex)
-						internalAllRequestsFailed(ex)
-						return@launch
-					}
-					logger.debug(TAG) {
-						"$deviceAddress: Remote public key hash verified successfully"
+	private suspend fun ensureEncryptionReady() {
+		val handshake = _handshake ?: return
+		if (!handshake.ready.isCompleted && handshake.started.compareAndSet(false, true)) {
+			_scope.launch {
+				try {
+					withTimeout(config.handshakeTimeout) {
+						sendHandshake(handshake)
+						handshake.ready.await()
 					}
 				}
-
-				val myKeyPair = _handshakeKeyPair ?: LapisKeyExchange.generateKeyPair().also { _handshakeKeyPair = it }
-
-				val ready = _handshakeReady
-				if (ready == null || !ready.isCompleted) {
-					// If we haven't initiated, send our public key too (Symmetric Handshake)
-					if (ready == null) {
-						logger.debug(TAG) {
-							"$deviceAddress: Remote initiated handshake, responding with our public key"
-						}
-						_handshakeReady = CompletableDeferred()
-						startHandshake()
-					}
-
-					val sharedSecret = LapisKeyExchange.deriveSharedSecret(myKeyPair.private, packet.publicKey)
-
-					val encryptionImpl = when {
-						marker.factory != null -> marker.factory.invoke(sharedSecret)
-						marker.deriveKey != null -> {
-							val key = marker.deriveKey.invoke(sharedSecret)
-							LapisEncryption.aesGcm(key)
-						}
-						else -> {
-							val info = marker.hkdfInfo ?: "LapisBT-RPC-v1"
-							val sessionKey = HkdfUtil.deriveKey(
-								inputKeyingMaterial = sharedSecret,
-								info = info.toByteArray(),
-								targetLength = 32, // 256-bit AES
-							)
-							LapisEncryption.aesGcm(sessionKey)
-						}
-					}
-
-					packetProcessor.encryption = encryptionImpl
-					_handshakeReady?.complete(Unit)
-					interceptor.interceptHandshakeSuccess(
-						deviceAddress = deviceAddress,
-						remotePublicKeyBytes = packet.publicKey,
-						sharedSecret = sharedSecret,
-						sessionKey = encryptionImpl.sessionKey,
-					)
-					logger.debug(TAG) {
-						"$deviceAddress: Handshake completed successfully"
-					}
+				catch (e: TimeoutCancellationException) {
+					failHandshake(handshake, LapisHandshakeException("Encryption handshake timed out", e))
 				}
-				else {
-					logger.debug(TAG) {
-						"$deviceAddress: Handshake already ready, ignoring redundant handshake packet"
-					}
-				}
-			}
-			catch (e: Throwable) {
-				if (e is CancellationException) {
+				catch (e: CancellationException) {
 					throw e
 				}
-				logger.error(TAG, e) {
-					"Error processing handshake"
+				catch (e: Exception) {
+					failHandshake(handshake, e)
 				}
-				_handshakeReady?.completeExceptionally(e)
-				internalAllRequestsFailed(e)
 			}
+		}
+		handshake.ready.await()
+	}
+
+	private fun failHandshake(handshake: Handshake, cause: Exception) {
+		val failure = cause as? LapisHandshakeException ?: LapisHandshakeException("Encryption handshake failed", cause)
+		synchronized(_handshakeLock) {
+			handshake.sent.completeExceptionally(failure)
+			handshake.ready.completeExceptionally(failure)
+		}
+	}
+
+	private suspend fun sendHandshake(handshake: Handshake) {
+		sendPacket(LapisRpcPacket.Handshake(requestId = generateId(), publicKey = handshake.keyPair.public.encoded))
+		handshake.sent.complete(Unit)
+	}
+
+	private suspend fun processHandshake(packet: LapisRpcPacket.Handshake) {
+		val handshake = _handshake ?: return
+		if (handshake.ready.isCompleted) return
+		val marker = handshake.marker
+		try {
+			marker.pinnedPublicKeyHash?.let { expected ->
+				val actual = MessageDigest.getInstance("SHA-256").digest(packet.publicKey)
+				if (!MessageDigest.isEqual(expected, actual)) {
+					throw LapisHandshakeException("Pinned public key verification failed")
+				}
+			}
+
+			val sharedSecret = LapisKeyExchange.deriveSharedSecret(handshake.keyPair.private, packet.publicKey)
+			val encryption = when {
+				marker.factory != null -> marker.factory.invoke(sharedSecret)
+				marker.deriveKey != null -> LapisEncryption.aesGcm(marker.deriveKey.invoke(sharedSecret))
+				else -> LapisEncryption.fromSharedSecret(sharedSecret, marker.hkdfInfo ?: "LapisBT-RPC-v1")
+			}
+
+			if (handshake.started.compareAndSet(false, true)) {
+				sendHandshake(handshake)
+			}
+			handshake.sent.await()
+			synchronized(_handshakeLock) {
+				if (_handshake !== handshake || handshake.ready.isCompleted) return
+				packetProcessor.encryption = encryption
+				handshake.ready.complete(encryption)
+			}
+			_scope.launch {
+				interceptor.interceptHandshakeSuccess(
+					deviceAddress = deviceAddress,
+					remotePublicKeyBytes = packet.publicKey,
+					sharedSecret = sharedSecret,
+					sessionKey = encryption.sessionKey,
+				)
+			}
+		}
+		catch (e: CancellationException) {
+			throw e
+		}
+		catch (e: Exception) {
+			logger.error(TAG, e) { "Error processing handshake" }
+			failHandshake(handshake, e)
 		}
 	}
 
@@ -1179,7 +1123,7 @@ internal class BluetoothDeviceRpc(
 		methodMetadataAnnotations: List<Annotation> = emptyList(),
 	) {
 		// A check for the marker because we only have to send a handshake for automatic encryption
-		if (packet !is LapisRpcPacket.Handshake && _encryptionMarker != null) {
+		if (packet !is LapisRpcPacket.Handshake) {
 			ensureEncryptionReady()
 		}
 
@@ -1218,6 +1162,10 @@ internal class BluetoothDeviceRpc(
 
 		logger.debug(TAG) {
 			"$deviceAddress: Disposing instance (hash: ${hashCode()})..."
+		}
+		synchronized(_handshakeLock) {
+			_handshake?.sent?.cancel()
+			_handshake?.ready?.completeExceptionally(CancellationException("RPC connection closed"))
 		}
 		packetProcessor.dispose()
 
