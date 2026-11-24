@@ -136,6 +136,15 @@ class LapisBtRpcRegularTest {
 	}
 
 	@Test
+	fun `empty return flow completes and the peer still answers calls`() = runTest(timeout = 5.seconds) {
+		setupConnection()
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+
+		assertThat(client.streamReturn(0).toList()).isEmpty()
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+	}
+
+	@Test
 	fun `request metadata works`() = runTest(timeout = 10.seconds) {
 		val testMetadata = "SecretToken-123"
 		this.setupConnection(

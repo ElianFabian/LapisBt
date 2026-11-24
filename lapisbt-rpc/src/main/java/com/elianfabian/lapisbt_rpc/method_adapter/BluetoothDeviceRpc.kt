@@ -92,8 +92,6 @@ internal class BluetoothDeviceRpc(
 	private val _pendingClientMethodByRequestId = ConcurrentHashMap<Int, Method>()
 	private val _pendingServerMethodByRequestId = ConcurrentHashMap<Int, Method>()
 
-	// Force to fully process the response before being able to process the method execution end
-	private val _responseProcessingGates = ConcurrentHashMap<Int, CompletableDeferred<Unit>>()
 	private val _pendingFlowParameterChannelsById = ConcurrentHashMap<Int, SendChannel<Any?>>()
 	private val _pendingFlowParameterById = ConcurrentHashMap<Int, Flow<Any?>>()
 	private val _pendingFlowParameterJobById = ConcurrentHashMap<Int, Job>()
@@ -864,41 +862,31 @@ internal class BluetoothDeviceRpc(
 	}
 
 	private suspend fun processResponse(response: LapisRpcPacket.Response) {
-		val gate = _responseProcessingGates.getOrPut(response.requestId) {
-			CompletableDeferred()
+		val method = _pendingClientMethodByRequestId[response.requestId] ?: error("No pending method found for response id: ${response.requestId}")
+
+		val adapter = getMethodAdapter(method)
+
+		logger.verbose(TAG) {
+			"Found pending method for response with id ${response.requestId}: ${method.name}, return type: ${method.returnType}, return type kotlin: ${method.returnType.kotlin}, generic return type: ${method.genericReturnType}"
 		}
 
-		try {
-			val method = _pendingClientMethodByRequestId[response.requestId] ?: error("No pending method found for response id: ${response.requestId}")
+		val outputType = adapter.getOutputType(method)
 
-			val adapter = getMethodAdapter(method)
+		val serializer = serializationStrategy.serializerForClass(outputType) ?: error("No serializer found for return type: ${method.returnType.kotlin}")
 
-			logger.verbose(TAG) {
-				"Found pending method for response with id ${response.requestId}: ${method.name}, return type: ${method.returnType}, return type kotlin: ${method.returnType.kotlin}, generic return type: ${method.genericReturnType}"
-			}
+		val deserializedResult = serializer.deserialize(ByteArrayInputStream(response.rawData))
 
-			val outputType = adapter.getOutputType(method)
+		val lapisResponse = LapisResponse(
+			requestId = response.requestId,
+			data = deserializedResult,
+		)
 
-			val serializer = serializationStrategy.serializerForClass(outputType) ?: error("No serializer found for return type: ${method.returnType.kotlin}")
+		adapter.onResult(
+			requestId = response.requestId,
+			result = deserializedResult,
+		)
 
-			val deserializedResult = serializer.deserialize(ByteArrayInputStream(response.rawData))
-
-			val lapisResponse = LapisResponse(
-				requestId = response.requestId,
-				data = deserializedResult,
-			)
-
-			adapter.onResult(
-				requestId = response.requestId,
-				result = deserializedResult,
-			)
-
-			interceptor.interceptIncomingResponse(deviceAddress = deviceAddress, response = lapisResponse)
-
-		}
-		finally {
-			gate.complete(Unit)
-		}
+		interceptor.interceptIncomingResponse(deviceAddress = deviceAddress, response = lapisResponse)
 	}
 
 	private suspend fun processErrorResponse(errorResponse: LapisRpcPacket.ErrorResponse) {
@@ -944,20 +932,8 @@ internal class BluetoothDeviceRpc(
 	}
 
 	private suspend fun processMethodExecutionEnd(completion: LapisRpcPacket.Completion) {
-		val gate = _responseProcessingGates.getOrPut(completion.requestId) {
-			CompletableDeferred()
-		}
-
-		gate.await()
-
-		if (_responseProcessingGates.remove(completion.requestId) == null) {
-			logger.verbose(TAG) {
-				"[Warning] The method execution end for request id ${completion.requestId} was already processed"
-			}
-			return
-		}
-
-		val method = _pendingClientMethodByRequestId.remove(completion.requestId) ?: error("No pending method found for method execution end id: ${completion.requestId}")
+		// Responses are processed in order by the receive loop. An empty flow has only a completion.
+		val method = _pendingClientMethodByRequestId.remove(completion.requestId) ?: return
 
 		val adapter = getMethodAdapter(method)
 
@@ -1251,7 +1227,6 @@ internal class BluetoothDeviceRpc(
 		_pendingFlowParameterChannelsById.clear()
 		_pendingFlowParameterById.clear()
 		_pendingFlowParameterJobById.clear()
-		_responseProcessingGates.clear()
 	}
 
 	private fun generateId() = _nextId.getAndIncrement()
