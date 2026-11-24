@@ -24,12 +24,15 @@ import com.elianfabian.lapisbt.util.convertToScanMode
 import com.elianfabian.lapisbt.util.toModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -139,6 +142,7 @@ internal class LapisBtImpl(
 
 	private val _bluetoothServerSocketByServiceUuid: MutableMap<UUID, LapisBluetoothServerSocket> = ConcurrentHashMap()
 	private val _clientSocketByAddress: MutableMap<BluetoothDevice.Address, LapisBluetoothSocket> = ConcurrentHashMap()
+	private val _connectionAttemptByAddress = ConcurrentHashMap<BluetoothDevice.Address, Job>()
 	private val _readMutex = KeyedMutex<BluetoothDevice.Address>()
 	private val _writeMutex = KeyedMutex<BluetoothDevice.Address>()
 
@@ -459,24 +463,11 @@ internal class LapisBtImpl(
 			return false
 		}
 
-		val clientSocket = _clientSocketByAddress[deviceAddress] ?: return false
-
-		if (clientSocket.isConnected) {
+		val attempt = _connectionAttemptByAddress[deviceAddress] ?: return false
+		if (attempt.isCancelled || attempt.isCompleted || _clientSocketByAddress.containsKey(deviceAddress)) {
 			return false
 		}
-
-		try {
-			clientSocket.close()
-			_clientSocketByAddress.remove(deviceAddress)
-
-			updateDeviceInAllLists(deviceAddress) { device ->
-				device.copy(connectionState = BluetoothDevice.ConnectionState.Disconnected)
-			}
-		}
-		catch (_: IOException) {
-			return false
-		}
-
+		attempt.cancel()
 		return true
 	}
 
@@ -738,6 +729,7 @@ internal class LapisBtImpl(
 		}
 
 		_scope.cancel()
+		_connectionAttemptByAddress.values.forEach { it.cancel() }
 
 		_bluetoothServerSocketByServiceUuid.forEach { (_, serverSocket) ->
 			serverSocket.close()
@@ -1065,6 +1057,7 @@ internal class LapisBtImpl(
 		_scope.launch {
 			_bluetoothState.collect { state ->
 				if (state == LapisBt.BluetoothState.Off) {
+					_connectionAttemptByAddress.values.forEach { it.cancel() }
 					_bluetoothServerSocketByServiceUuid.forEach { (_, serverSocket) ->
 						serverSocket.close()
 					}
@@ -1363,94 +1356,81 @@ internal class LapisBtImpl(
 			return LapisBt.ConnectionResult.BluetoothDisabled
 		}
 
-		_pairedDevices.update { devices ->
-			devices.map { device ->
-				if (device.address == deviceAddress) {
+		return coroutineScope {
+			val attempt = async(start = CoroutineStart.LAZY) {
+				updateDeviceInAllLists(deviceAddress) { device ->
 					device.copy(connectionState = BluetoothDevice.ConnectionState.Connecting)
 				}
-				else device
+				connectWithRetries(deviceAddress, serviceUuid, insecure, maxRetries, retryDelay)
 			}
-		}
-		_scannedDevices.update { devices ->
-			devices.map { scannedDevice ->
-				if (scannedDevice.device.address == deviceAddress) {
-					scannedDevice.copy(
-						device = scannedDevice.device.copy(connectionState = BluetoothDevice.ConnectionState.Connecting)
-					)
-				}
-				else scannedDevice
+			if (_clientSocketByAddress.containsKey(deviceAddress) ||
+				_connectionAttemptByAddress.putIfAbsent(deviceAddress, attempt) != null
+			) {
+				attempt.cancel()
+				return@coroutineScope LapisBt.ConnectionResult.CouldNotConnect
 			}
-		}
 
+			try {
+				attempt.await()
+			}
+			catch (e: CancellationException) {
+				// A cancelled caller remains cancelled. Cancelling just the attempt is a normal result.
+				ensureActive()
+				LapisBt.ConnectionResult.CouldNotConnect
+			}
+			finally {
+				if (!_clientSocketByAddress.containsKey(deviceAddress)) {
+					updateDeviceInAllLists(deviceAddress) { device ->
+						device.copy(connectionState = BluetoothDevice.ConnectionState.Disconnected)
+					}
+				}
+				_connectionAttemptByAddress.remove(deviceAddress, attempt)
+			}
+		}
+	}
+
+	private suspend fun connectWithRetries(
+		deviceAddress: BluetoothDevice.Address,
+		serviceUuid: UUID,
+		insecure: Boolean,
+		maxRetries: Int,
+		retryDelay: Duration,
+	): LapisBt.ConnectionResult {
 		val androidDevice = lapisAdapter.getRemoteDevice(deviceAddress.value)
+		for (attempt in 0..maxRetries) {
+			if (attempt > 0) delay(retryDelay)
+			currentCoroutineContext().ensureActive()
 
-		val clientSocket = if (insecure) {
-			androidDevice.createInsecureRfcommSocketToServiceRecord(serviceUuid)
-		}
-		else androidDevice.createRfcommSocketToServiceRecord(serviceUuid)
+			val socket = if (insecure) {
+				androidDevice.createInsecureRfcommSocketToServiceRecord(serviceUuid)
+			}
+			else androidDevice.createRfcommSocketToServiceRecord(serviceUuid)
+			var registered = false
+			try {
+				awaitSocketOperation(close = { socket.close() }, operation = { socket.connect() })
+				currentCoroutineContext().ensureActive()
 
-		logger.debug(TAG) {
-			"connectToDeviceInternal($deviceAddress, ${clientSocket.hashCode()}): socket created"
-		}
-
-		val connectedAndroidDevice = clientSocket.remoteDevice
-		_clientSocketByAddress[BluetoothDevice.Address(connectedAndroidDevice.address)] = clientSocket
-
-		logger.debug(TAG) {
-			"connectToDeviceInternal($deviceAddress): attempting to connect socket..."
-		}
-		_skipDisconnectionEventForDevices.add(deviceAddress)
-		var connected = false
-		try {
-			connected = clientSocket.tryConnect(
-				maxRetries = maxRetries,
-				retryDelay = retryDelay,
-			)
-		}
-		catch (e: CancellationException) {
-			throw e
-		}
-		catch (e: Exception) {
-			logger.error(TAG, e) { "connectToDeviceInternal($deviceAddress): Unexpected crash during connection loop" }
-		}
-		finally {
-			_skipDisconnectionEventForDevices.remove(deviceAddress)
-			if (!connected && _clientSocketByAddress.remove(deviceAddress, clientSocket)) {
-				closeSocket { clientSocket.close() }
-				updateDeviceInAllLists(deviceAddress) { device ->
-					device.copy(connectionState = BluetoothDevice.ConnectionState.Disconnected)
+				val device = socket.remoteDevice.toModel(connectionState = BluetoothDevice.ConnectionState.Connected)
+				if (_clientSocketByAddress.putIfAbsent(deviceAddress, socket) != null) {
+					return LapisBt.ConnectionResult.CouldNotConnect
+				}
+				registered = true
+				updateDevices()
+				_connectedDevices.update { devices -> devices.filterNot { it.address == deviceAddress } + device }
+				_events.tryEmit(LapisBt.Event.OnDeviceConnected(device = device, connectedLocally = true))
+				return LapisBt.ConnectionResult.ConnectionEstablished(device)
+			}
+			catch (e: IOException) {
+				logger.error(TAG, e) { "RFCOMM connection attempt ${attempt + 1} failed for $deviceAddress" }
+				if (!e.message.orEmpty().contains("read failed, socket might closed or timeout")) {
+					break
 				}
 			}
-		}
-		logger.info(TAG) {
-			"connectToDeviceInternal($deviceAddress): connection attempt result: success=$connected"
-		}
-
-		if (!connected) {
-			return LapisBt.ConnectionResult.CouldNotConnect
-		}
-
-		val connectedDevice = connectedAndroidDevice.toModel(
-			connectionState = BluetoothDevice.ConnectionState.Connected,
-		)
-
-		updateDevices()
-
-		_connectedDevices.update { devices ->
-			if (devices.none { it.address == connectedDevice.address }) {
-				devices + connectedDevice
+			finally {
+				if (!registered) closeSocket { socket.close() }
 			}
-			else devices
 		}
-
-		_events.emit(
-			LapisBt.Event.OnDeviceConnected(
-				device = connectedDevice,
-				connectedLocally = true,
-			)
-		)
-
-		return LapisBt.ConnectionResult.ConnectionEstablished(connectedDevice)
+		return LapisBt.ConnectionResult.CouldNotConnect
 	}
 
 
@@ -1468,31 +1448,7 @@ internal class LapisBtImpl(
 		}
 	}
 
-	private suspend fun LapisBluetoothSocket.tryConnect(
-		maxRetries: Int,
-		retryDelay: Duration,
-	): Boolean {
-		val totalAttempts = maxRetries + 1
-		for (attempt in 1..totalAttempts) {
-			if (attempt > 1) {
-				// Give the Android stack time to recover before retrying.
-				delay(retryDelay)
-			}
-			try {
-				awaitSocketOperation(close = { close() }, operation = { connect() })
-				return true
-			}
-			catch (e: IOException) {
-				val message = e.message.orEmpty()
-				logger.error(TAG, e) { "tryConnect: Attempt $attempt/$totalAttempts failed. Message: $message" }
-				if (!message.contains("read failed, socket might closed or timeout")) {
-					break
-				}
-			}
-		}
-		logger.warning(TAG) { "tryConnect failed after $totalAttempts attempts" }
-		return false
-	}
+
 
 	@OptIn(ExperimentalCoroutinesApi::class)
 	private suspend fun <T> awaitSocketOperation(

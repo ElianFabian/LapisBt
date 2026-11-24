@@ -14,6 +14,7 @@ import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
@@ -27,9 +28,53 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration.Companion.INFINITE
+import kotlin.time.Duration.Companion.ZERO
 
 @OptIn(ExperimentalCoroutinesApi::class, InternalBluetoothReflectionApi::class)
 class RfcommCancellationTest {
+
+	@Test
+	fun `a retry closes the first socket and connects with a fresh one`() = runTest(timeout = 8.seconds) {
+		val sockets = mutableListOf<RetrySocket>()
+		val fixture = Fixture { remote ->
+			RetrySocket(remote, fail = sockets.isEmpty()).also { sockets.add(it) }
+		}
+		try {
+			val result = fixture.lapisBt.connectToDevice(fixture.peer.address, fixture.uuid, maxRetries = 1, retryDelay = ZERO)
+
+			assertThat(result).isInstanceOf(LapisBt.ConnectionResult.ConnectionEstablished::class.java)
+			assertThat(sockets).hasSize(2)
+			assertThat(sockets[0].closed.isCompleted).isTrue()
+			assertThat(sockets[1].isConnected).isTrue()
+		}
+		finally {
+			fixture.close()
+		}
+	}
+
+	@Test
+	fun `explicit cancellation stops an outgoing connection during retry delay`() = runTest(timeout = 5.seconds) {
+		val firstSocketClosed = CompletableDeferred<Unit>()
+		var socketsCreated = 0
+		val fixture = Fixture { remote ->
+			socketsCreated++
+			RetrySocket(remote, fail = true, closed = firstSocketClosed)
+		}
+		try {
+			val connecting = async {
+				fixture.lapisBt.connectToDevice(fixture.peer.address, fixture.uuid, maxRetries = 1, retryDelay = INFINITE)
+			}
+			firstSocketClosed.await()
+
+			assertThat(fixture.lapisBt.cancelConnectionAttempt(fixture.peer.address)).isTrue()
+			assertThat(connecting.await()).isEqualTo(LapisBt.ConnectionResult.CouldNotConnect)
+			assertThat(socketsCreated).isEqualTo(1)
+		}
+		finally {
+			fixture.close()
+		}
+	}
 
 	@Test
 	fun `cancelling a coroutine closes its blocked accept and clears the listener`() = runTest(timeout = 8.seconds) {
@@ -81,7 +126,28 @@ class RfcommCancellationTest {
 		suspend fun awaitClose(): Boolean = withContext(Dispatchers.IO) { closed.await(2, TimeUnit.SECONDS) }
 	}
 
-	private class Fixture {
+	private class RetrySocket(
+		override val remoteDevice: LapisBluetoothDevice,
+		private val fail: Boolean,
+		val closed: CompletableDeferred<Unit> = CompletableDeferred(),
+	) : LapisBluetoothSocket {
+		override val inputStream = byteArrayOf().inputStream()
+		override val outputStream = ByteArrayOutputStream()
+		override var isConnected = false
+			private set
+
+		override fun connect() {
+			if (fail) throw IOException("read failed, socket might closed or timeout")
+			isConnected = true
+		}
+
+		override fun close() {
+			isConnected = false
+			closed.complete(Unit)
+		}
+	}
+
+	private class Fixture(socketFactory: ((LapisBluetoothDevice) -> LapisBluetoothSocket)? = null) {
 		init { Dispatchers.setMain(UnconfinedTestDispatcher()) }
 
 		val uuid: UUID = UUID.randomUUID()
@@ -109,7 +175,7 @@ class RfcommCancellationTest {
 		}
 		private val adapter = object : LapisBluetoothAdapter by baseAdapter {
 			override fun getRemoteDevice(address: String) = object : LapisBluetoothDevice by remote {
-				override fun createRfcommSocketToServiceRecord(uuid: UUID) = socket
+				override fun createRfcommSocketToServiceRecord(uuid: UUID) = socketFactory?.invoke(remote) ?: socket
 			}
 
 			override fun listenUsingRfcommWithServiceRecord(name: String, uuid: UUID) = listener
