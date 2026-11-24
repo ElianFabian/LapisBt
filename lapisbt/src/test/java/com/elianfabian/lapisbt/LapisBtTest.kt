@@ -9,7 +9,9 @@ import com.elianfabian.lapisbt.simulated.SimulatedAndroidHelper
 import com.elianfabian.lapisbt.simulated.SimulatedBluetoothConfiguration
 import com.elianfabian.lapisbt.simulated.SimulatedBluetoothEnvironment
 import com.elianfabian.lapisbt.simulated.SimulatedLapisBluetoothAdapter
+import com.elianfabian.lapisbt.simulated.SimulatedLapisBluetoothDevice
 import com.elianfabian.lapisbt.simulated.SimulatedLapisBluetoothEvents
+import com.elianfabian.lapisbt.util.AndroidBluetoothDevice
 import com.elianfabian.lapisbt.util.AndroidInternalConstants
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +20,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -189,6 +192,40 @@ class LapisBtTest {
 		}
 		finally {
 			lapisBt.dispose()
+		}
+	}
+
+	@Test
+	fun `LE ACL disconnect leaves a Classic socket open for the same address`() = runTest(timeout = 8.seconds) {
+		val local = environment.createDevice()
+		val peer = environment.createDevice()
+		val serviceUuid = UUID.randomUUID()
+		try {
+			val listener = launch { peer.lapisBt.startBluetoothServerWithoutPairing("Test", serviceUuid) }
+			peer.lapisBt.activeBluetoothServersUuids.first { serviceUuid in it }
+			assertThat(local.lapisBt.connectToDeviceWithoutPairing(peer.address, serviceUuid))
+				.isInstanceOf(LapisBt.ConnectionResult.ConnectionEstablished::class.java)
+			listener.join()
+
+			val events = checkNotNull(environment.getDeviceEvents(local.address.value))
+			val remote = SimulatedLapisBluetoothDevice(
+				address = peer.address.value,
+				name = null,
+				bluetoothEvents = events,
+				environment = environment,
+				requesterAddress = local.address.value,
+			)
+
+			events.emitDeviceDisconnected(remote, AndroidBluetoothDevice.TRANSPORT_LE)
+			runCurrent()
+			assertThat(local.lapisBt.connectedDevices.value.map { it.address }).containsExactly(peer.address)
+			assertThat(local.lapisBt.sendData(peer.address) { it.write(42) }).isTrue()
+
+			events.emitDeviceDisconnected(remote, AndroidBluetoothDevice.TRANSPORT_BREDR)
+			local.lapisBt.connectedDevices.first { it.isEmpty() }
+		}
+		finally {
+			environment.dispose()
 		}
 	}
 

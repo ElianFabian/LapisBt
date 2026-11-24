@@ -8,7 +8,7 @@ internal interface LapisBluetoothEvents {
 	val bluetoothStateFlow: SharedFlow<Int>
 	val deviceAliasChangeFlow: SharedFlow<LapisBluetoothDevice>
 	val deviceBondStateChangeFlow: SharedFlow<LapisBluetoothDevice>
-	val deviceDisconnectedFlow: SharedFlow<LapisBluetoothDevice>
+	val deviceDisconnectedFlow: SharedFlow<DeviceDisconnectedEvent>
 	val unbondReasonFlow: SharedFlow<UnbondReasonEvent>
 	val deviceNameFlow: SharedFlow<String?>
 	val deviceUuidsChangedFlow: SharedFlow<UuidsChangedEvent>
@@ -21,6 +21,10 @@ internal interface LapisBluetoothEvents {
 
 	fun dispose()
 
+	data class DeviceDisconnectedEvent(
+		val device: LapisBluetoothDevice,
+		val transport: Int,
+	)
 
 	data class DeviceFoundEvent(
 		val androidDevice: LapisBluetoothDevice,

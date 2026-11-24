@@ -45,8 +45,8 @@ internal class LapisBluetoothEventsImpl(
 	private val _unbondReasonFlow = MutableSharedFlow<LapisBluetoothEvents.UnbondReasonEvent>(extraBufferCapacity = Int.MAX_VALUE)
 	override val unbondReasonFlow = _unbondReasonFlow.asSharedFlow()
 
-	private val _deviceDisconnectedFlow = MutableSharedFlow<LapisBluetoothDevice>(extraBufferCapacity = Int.MAX_VALUE)
-	override val deviceDisconnectedFlow: SharedFlow<LapisBluetoothDevice> = _deviceDisconnectedFlow.asSharedFlow()
+	private val _deviceDisconnectedFlow = MutableSharedFlow<LapisBluetoothEvents.DeviceDisconnectedEvent>(extraBufferCapacity = Int.MAX_VALUE)
+	override val deviceDisconnectedFlow = _deviceDisconnectedFlow.asSharedFlow()
 
 	private val _deviceNameFlow = MutableSharedFlow<String?>(extraBufferCapacity = Int.MAX_VALUE)
 	override val deviceNameFlow = _deviceNameFlow.asSharedFlow()
@@ -159,16 +159,8 @@ internal class LapisBluetoothEventsImpl(
 	)
 
 	private val _deviceConnectionReceiver = DeviceConnectionStateChangeBroadcastReceiver(
-		onConnectionStateChange = { androidDevice, isConnected ->
-			logger.verbose(TAG) {
-				"onConnectionStateChange(device: $androidDevice, isConnected: $isConnected)"
-			}
-			// When we try to connect to a paired device, this callback executes with isConnected to true and after some small time (around 4s)
-			// it executes again with isConnected to false, so the 'true' value here it's not reliable
-			// So we only care about the false value
-			if (!isConnected) {
-				_deviceDisconnectedFlow.tryEmit(LapisBluetoothDeviceImpl(androidDevice))
-			}
+		onDisconnected = { androidDevice, transport ->
+			_deviceDisconnectedFlow.tryEmit(LapisBluetoothEvents.DeviceDisconnectedEvent(LapisBluetoothDeviceImpl(androidDevice), transport))
 		}
 	)
 
@@ -278,10 +270,7 @@ internal class LapisBluetoothEventsImpl(
 		)
 		context.registerReceiver(
 			_deviceConnectionReceiver,
-			IntentFilter().apply {
-				addAction(AndroidBluetoothDevice.ACTION_ACL_CONNECTED)
-				addAction(AndroidBluetoothDevice.ACTION_ACL_DISCONNECTED)
-			},
+			IntentFilter(AndroidBluetoothDevice.ACTION_ACL_DISCONNECTED),
 		)
 		context.registerReceiver(
 			_deviceNameChangeReceiver,

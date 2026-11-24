@@ -6,6 +6,7 @@ import com.elianfabian.lapisbt.abstraction.LapisBluetoothDevice
 import com.elianfabian.lapisbt.abstraction.LapisBluetoothEvents
 import com.elianfabian.lapisbt.abstraction.impl.LapisBluetoothEventsImpl
 import com.elianfabian.lapisbt.logger.LapisLogger
+import com.elianfabian.lapisbt.util.AndroidBluetoothDevice
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -34,8 +35,8 @@ internal class SimulatedLapisBluetoothEvents(
 	private val _deviceBondStateChangeFlow = MutableSharedFlow<LapisBluetoothDevice>(extraBufferCapacity = Int.MAX_VALUE)
 	override val deviceBondStateChangeFlow: SharedFlow<LapisBluetoothDevice> = _deviceBondStateChangeFlow.asSharedFlow()
 
-	private val _deviceDisconnectedFlow = MutableSharedFlow<LapisBluetoothDevice>(extraBufferCapacity = Int.MAX_VALUE)
-	override val deviceDisconnectedFlow: SharedFlow<LapisBluetoothDevice> = _deviceDisconnectedFlow.asSharedFlow()
+	private val _deviceDisconnectedFlow = MutableSharedFlow<LapisBluetoothEvents.DeviceDisconnectedEvent>(extraBufferCapacity = Int.MAX_VALUE)
+	override val deviceDisconnectedFlow = _deviceDisconnectedFlow.asSharedFlow()
 
 	private val _deviceNameFlow = MutableSharedFlow<String?>(extraBufferCapacity = Int.MAX_VALUE)
 	override val deviceNameFlow: SharedFlow<String?> = _deviceNameFlow.asSharedFlow()
@@ -70,8 +71,8 @@ internal class SimulatedLapisBluetoothEvents(
 		_deviceFoundFlow.tryEmit(LapisBluetoothEvents.DeviceFoundEvent(device, rssi))
 	}
 
-	fun emitDeviceDisconnected(device: LapisBluetoothDevice) {
-		_deviceDisconnectedFlow.tryEmit(device)
+	fun emitDeviceDisconnected(device: LapisBluetoothDevice, transport: Int = AndroidBluetoothDevice.TRANSPORT_BREDR) {
+		_deviceDisconnectedFlow.tryEmit(LapisBluetoothEvents.DeviceDisconnectedEvent(device, transport))
 	}
 
 	fun emitDeviceBondState(device: LapisBluetoothDevice) {

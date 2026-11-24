@@ -948,8 +948,9 @@ internal class LapisBtImpl(
 			}
 		}
 		_scope.launch {
-			bluetoothEvents.deviceDisconnectedFlow.collect { disconnectedAndroidDevice ->
-				val targetDeviceAddress = BluetoothDevice.Address(disconnectedAndroidDevice.address)
+			bluetoothEvents.deviceDisconnectedFlow.collect { event ->
+				if (event.transport == AndroidBluetoothDevice.TRANSPORT_LE) return@collect
+				val targetDeviceAddress = BluetoothDevice.Address(event.device.address)
 
 				logger.verbose(TAG) {
 					"Disconnection event received for ${targetDeviceAddress}. skipEvents=$_skipDisconnectionEventForDevices"
