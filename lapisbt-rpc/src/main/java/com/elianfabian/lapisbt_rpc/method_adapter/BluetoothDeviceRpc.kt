@@ -71,6 +71,7 @@ import java.security.KeyPair
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -87,7 +88,8 @@ internal class BluetoothDeviceRpc(
 ) {
 	private val _scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-	private var _isDisposed = false
+	private val _disposed = AtomicBoolean()
+	private val _isDisposed get() = _disposed.get()
 
 	private val _pendingClientMethodByRequestId = ConcurrentHashMap<Int, Method>()
 	private val _pendingServerMethodByRequestId = ConcurrentHashMap<Int, Method>()
@@ -103,7 +105,7 @@ internal class BluetoothDeviceRpc(
 
 	private var _handshakeKeyPair: KeyPair? = null
 
-	private val _returnTypeAdapters = mutableSetOf(
+	private val _returnTypeAdapters = listOf(
 		SuspendMethodAdapter(
 			deviceAddress = deviceAddress,
 			bluetoothDeviceRpc = this,
@@ -1208,10 +1210,9 @@ internal class BluetoothDeviceRpc(
 	}
 
 	private fun internalDispose() {
-		if (_isDisposed) {
+		if (!_disposed.compareAndSet(false, true)) {
 			return
 		}
-		_isDisposed = true
 
 		logger.debug(TAG) {
 			"$deviceAddress: Disposing instance (hash: ${hashCode()})..."
@@ -1221,7 +1222,6 @@ internal class BluetoothDeviceRpc(
 		_scope.cancel()
 
 		_returnTypeAdapters.forEach { it.dispose() }
-		_returnTypeAdapters.clear()
 		_pendingClientMethodByRequestId.clear()
 		_pendingServerMethodByRequestId.clear()
 		_pendingFlowParameterChannelsById.clear()

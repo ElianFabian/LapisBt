@@ -62,12 +62,7 @@ internal class SuspendMethodAdapter(
 		}
 		_activeServerJobs.clear()
 
-		_pendingContinuationsByRequestId.forEach { (_, continuation) ->
-			if (continuation.context.isActive) {
-				continuation.resumeWithException(CancellationException(message))
-			}
-		}
-		_pendingContinuationsByRequestId.clear()
+		failPendingCalls(CancellationException(message))
 	}
 
 	override fun getOutputType(method: Method): KClass<*> {
@@ -208,7 +203,7 @@ internal class SuspendMethodAdapter(
 		logger.debug(TAG) {
 			"Received result for request $requestId: $result"
 		}
-		_pendingContinuationsByRequestId[requestId]?.resume(result)
+		_pendingContinuationsByRequestId.remove(requestId)?.resume(result)
 	}
 
 	override fun onErrorMessage(requestId: Int, throwable: Throwable) {
@@ -222,11 +217,7 @@ internal class SuspendMethodAdapter(
 		logger.error(TAG) {
 			"onDeviceDisconnected(${_pendingContinuationsByRequestId.size})"
 		}
-		val continuations = _pendingContinuationsByRequestId.values.toList()
-		_pendingContinuationsByRequestId.clear()
-		continuations.forEach {
-			it.resumeWithException(CancellationException("Device '$deviceAddress' disconnected"))
-		}
+		failPendingCalls(CancellationException("Device '$deviceAddress' disconnected"))
 
 		val jobs = _activeServerJobs.values.toList()
 		_activeServerJobs.clear()
@@ -239,16 +230,20 @@ internal class SuspendMethodAdapter(
 		logger.error(TAG) {
 			"onAllRequestsFailed resume with exception: $throwable | ${currentCoroutineContext()}"
 		}
-		val continuations = _pendingContinuationsByRequestId.values.toList()
-		_pendingContinuationsByRequestId.clear()
-		continuations.forEach {
-			it.resumeWithException(throwable)
-		}
+		failPendingCalls(throwable)
 
 		val jobs = _activeServerJobs.values.toList()
 		_activeServerJobs.clear()
 		jobs.forEach {
 			it.cancel(CancellationException("Internal error", throwable))
+		}
+	}
+
+	private fun failPendingCalls(throwable: Throwable) {
+		_pendingContinuationsByRequestId.forEach { (requestId, continuation) ->
+			if (_pendingContinuationsByRequestId.remove(requestId, continuation)) {
+				continuation.resumeWithException(throwable)
+			}
 		}
 	}
 
