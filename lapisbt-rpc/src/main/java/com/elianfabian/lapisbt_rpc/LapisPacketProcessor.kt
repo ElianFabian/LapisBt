@@ -435,11 +435,17 @@ internal class DefaultLapisPacketProcessor(
 							if (packet.index == firstPacket.length - 1) {
 								val fullPayload = ByteArray(firstPacket.actualPayloadSize)
 								val fullPayloadByteBuffer = ByteBuffer.wrap(fullPayload)
-								packets.forEach { fragment ->
-									fullPayloadByteBuffer.put(fragment.payload)
+								packets.forEachIndexed { index, fragment ->
+									// The final continuation frame is padded to the fixed wire size.
+									val payloadSize = if (index == packets.lastIndex) {
+										minOf(fragment.payload.size, fullPayloadByteBuffer.remaining())
+									}
+									else fragment.payload.size
+									fullPayloadByteBuffer.put(fragment.payload, 0, payloadSize)
 								}
+								check(!fullPayloadByteBuffer.hasRemaining()) { "Incomplete packet payload" }
 
-								var actualPayload = fullPayload.copyOfRange(0, firstPacket.actualPayloadSize)
+								var actualPayload = fullPayload
 
 								val packetType = CompleteBluetoothPacket.Type.fromByte(firstPacket.type)
 								if (firstPacket.encrypted) {

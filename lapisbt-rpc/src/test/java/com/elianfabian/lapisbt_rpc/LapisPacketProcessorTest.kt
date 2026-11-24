@@ -1,0 +1,69 @@
+package com.elianfabian.lapisbt_rpc
+
+import com.elianfabian.lapisbt.logger.LapisLogger
+import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.BLUETOOTH_PACKET_LENGTH
+import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.FIRST_FRAGMENT_PAYLOAD_CAPACITY
+import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor.Companion.FRAGMENT_PAYLOAD_CAPACITY
+import com.elianfabian.lapisbt_rpc.model.CompleteBluetoothPacket
+import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Test
+import java.io.ByteArrayOutputStream
+
+class LapisPacketProcessorTest {
+
+	@Test
+	fun `round trip excludes padding from a partial continuation frame`() = runBlocking {
+		assertRoundTrip(FIRST_FRAGMENT_PAYLOAD_CAPACITY + 1, frameCount = 2)
+	}
+
+	@Test
+	fun `round trip preserves payloads at fragment boundaries`() = runBlocking {
+		val twoFrameCapacity = FIRST_FRAGMENT_PAYLOAD_CAPACITY + FRAGMENT_PAYLOAD_CAPACITY
+		assertRoundTrip(FIRST_FRAGMENT_PAYLOAD_CAPACITY, frameCount = 1)
+		assertRoundTrip(twoFrameCapacity - 1, frameCount = 2)
+		assertRoundTrip(twoFrameCapacity, frameCount = 2)
+		assertRoundTrip(twoFrameCapacity + 1, frameCount = 3)
+	}
+
+	private suspend fun assertRoundTrip(payloadSize: Int, frameCount: Int) = withTimeout(5_000) {
+		val sender = DefaultLapisPacketProcessor(LapisLogger.Silent)
+		val receiver = DefaultLapisPacketProcessor(LapisLogger.Silent)
+		// High byte diversity keeps compression from changing the frame boundaries.
+		val payload = ByteArray(payloadSize) { it.toByte() }
+		val type = CompleteBluetoothPacket.Type.Response
+		val written = CompletableDeferred<ByteArray>()
+		val output = object : ByteArrayOutputStream() {
+			override fun write(bytes: ByteArray, offset: Int, length: Int) {
+				super.write(bytes, offset, length)
+				if (size() == frameCount * BLUETOOTH_PACKET_LENGTH) {
+					written.complete(toByteArray())
+				}
+			}
+		}
+
+		try {
+			coroutineScope {
+				val writer = launch { sender.sendData(output) }
+				try {
+					sender.sendPacketData(type.byteValue, payload, emptyList())
+					receiver.receiveData(written.await().inputStream())
+					val packet = receiver.remoteCompletePackets.receive()
+					assertThat(packet.type).isEqualTo(type)
+					assertThat(packet.payloadStream.readBytes()).isEqualTo(payload)
+				}
+				finally {
+					writer.cancel()
+				}
+			}
+		}
+		finally {
+			sender.dispose()
+			receiver.dispose()
+		}
+	}
+}
