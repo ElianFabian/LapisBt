@@ -13,13 +13,10 @@ $appPackageName = 'com.elianfabian.lapisbt_rpc_testing'
 
 
 
-$realDevices = Get-AdbDevice | Where-Object { -not (Test-AdbEmulator -SerialNumber $_) }
+$realDevices = @(Get-LapisPhysicalTestDevices)
 if ($realDevices.Count -lt 2)
 {
-    Write-Error "This test requires 2 real devices connected"
-    Show-AdbDevice
-    Read-Host "Press enter to exit"
-    exit
+    throw "The RPC test requires two physical Android devices connected to ADB."
 }
 
 $device1 = New-DeviceObject $realDevices[0]
@@ -39,11 +36,7 @@ else
 
 Write-Host "client device: $clientDevice" -ForegroundColor Green
 Write-Host "server device: $serverDevice" -ForegroundColor Green
-$location = Get-Location
-Set-Location "$PSScriptRoot/.."
-./gradlew :lapisbt-rpc-testing:assembleDebug
-$apkPath = 'lapisbt-rpc-testing/build/outputs/apk/debug/lapisbt-rpc-testing-debug.apk'
-Set-Location $location
+$apkPath = Build-LapisTestApk -Module 'lapisbt-rpc-testing'
 
 foreach ($device in @($clientDevice, $serverDevice))
 {
@@ -63,20 +56,33 @@ foreach ($device in @($clientDevice, $serverDevice))
     Ensure-BluetoothOn $device
 }
 
-# --- Tests ---
-Test "Connect devices" {
-    $uuid = (New-Guid).Guid
+$uuid = (New-Guid).Guid
+$peerConnected = {
+    param([string] $SerialNumber, [string] $Address)
+    $connected = Get-LapisState -SerialNumber $SerialNumber -Name 'get-connected-devices' | ConvertFrom-Json
+    $connected -contains $Address
+}
+$connect = {
     Invoke-LapisAction -SerialNumber $serverDevice.SerialNumber -Action 'start-server' -Extras {
         New-AdbBundlePair -Key 'uuid' -String $uuid
+    }
+    Wait-LapisCondition -Description 'the RPC listener' -Check {
+        (Get-LapisActiveBluetoothServersUuids -SerialNumber $serverDevice.SerialNumber) -contains $uuid
     }
     Invoke-LapisAction -SerialNumber $clientDevice.SerialNumber -Action 'connect-device' -Extras {
         New-AdbBundlePair -Key 'address' -String $serverDevice.Address
         New-AdbBundlePair -Key 'uuid' -String $uuid
     }
 
-    Start-Sleep -Seconds 5
-    $connected = Get-LapisState -SerialNumber $clientDevice.SerialNumber -Name 'get-connected-devices' | ConvertFrom-Json
-    Assert-That $connected -Contain $serverDevice.Address
+    Wait-LapisCondition -Description 'the RPC connection on both phones' -Check {
+        (& $peerConnected $clientDevice.SerialNumber $serverDevice.Address) -and
+            (& $peerConnected $serverDevice.SerialNumber $clientDevice.Address)
+    }
+}
+
+# --- Tests ---
+Test "Connect devices" {
+    & $connect
 }
 
 Test "RPC: Greet" {
@@ -128,5 +134,24 @@ Test "RPC: Ping (Secondary Service)" {
     Assert-That $result -IsEqualTo 'pong'
 }
 
+
+Test "RPC calls work after disconnecting and reconnecting" {
+    Invoke-LapisAction -SerialNumber $clientDevice.SerialNumber -Action 'disconnect-device' -Extras {
+        New-AdbBundlePair -Key 'address' -String $serverDevice.Address
+    }
+    Wait-LapisCondition -Description 'both phones to release the old RPC connection' -Check {
+        -not (& $peerConnected $clientDevice.SerialNumber $serverDevice.Address) -and
+            -not (& $peerConnected $serverDevice.SerialNumber $clientDevice.Address)
+    }
+
+    & $connect
+    Invoke-LapisAction -SerialNumber $clientDevice.SerialNumber -Action 'call-greet' -Extras {
+        New-AdbBundlePair -Key 'address' -String $serverDevice.Address
+        New-AdbBundlePair -Key 'name' -String 'reconnected peer'
+    }
+    Wait-LapisCondition -Description 'the greeting on the new RPC connection' -Check {
+        (Get-LapisState -SerialNumber $clientDevice.SerialNumber -Name 'get-last-rpc-result') -eq 'Hello, reconnected peer!'
+    }
+}
 
 Read-Host "Press enter to exit..."

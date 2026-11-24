@@ -11,13 +11,10 @@ $appPackageName = 'com.elianfabian.bluetooth_testing'
     -BroadcastReceiver '.TestingBroadcastReceiver' `
     -Activity '.MainTestingActivity'
 
-$realDevices = Get-AdbDevice | Where-Object { -not (Test-AdbEmulator -SerialNumber $_) }
+$realDevices = @(Get-LapisPhysicalTestDevices)
 if ($realDevices.Count -lt 2)
 {
-    Write-Error "This test requires 2 real devices connected"
-    Show-AdbDevice
-    Read-Host "Press enter to exit"
-    exit
+    throw "The core Bluetooth test requires two physical Android devices connected to ADB."
 }
 
 $device1 = New-DeviceObject $realDevices[0]
@@ -38,13 +35,7 @@ else
 Write-Host "client device: $clientDevice" -ForegroundColor Green
 Write-Host "server device: $serverDevice" -ForegroundColor Green
 
-$location = Get-Location
-Set-Location "$PSScriptRoot/.."
-./gradlew :bluetooth-testing:assembleDebug
-$apkPath = 'bluetooth-testing/build/outputs/apk/debug/bluetooth-testing-debug.apk'
-Set-Location $location
-
-
+$apkPath = Build-LapisTestApk -Module 'lapisbt-testing'
 
 foreach ($device in @($clientDevice, $serverDevice))
 {
@@ -235,5 +226,72 @@ Test "disconnecting a device should make it disappear from connectedDevices" {
 }
 
 
+
+if ($clientDevice.ApiLevel -ge 33)
+{
+    Test "turning Bluetooth off closes a blocked read and allows reconnecting" {
+        $uuid = (New-Guid).Guid
+        $connect = {
+            Start-LapisServerWithoutPairing -SerialNumber $serverDevice.SerialNumber -Uuid $uuid
+            Wait-LapisCondition -Description 'the RFCOMM listener' -Check {
+                (Get-LapisActiveBluetoothServersUuids -SerialNumber $serverDevice.SerialNumber) -contains $uuid
+            }
+            Connect-LapisDeviceWithoutPairing -SerialNumber $clientDevice.SerialNumber -Address $serverDevice.Address -Uuid $uuid
+            Wait-LapisCondition -Description 'an RFCOMM connection on both phones' -Check {
+                $clientPeers = Get-LapisConnectedDevices -SerialNumber $clientDevice.SerialNumber |
+                    Where-Object { $_.connectionState -eq 'Connected' }
+                $serverPeers = Get-LapisConnectedDevices -SerialNumber $serverDevice.SerialNumber |
+                    Where-Object { $_.connectionState -eq 'Connected' }
+                ($clientPeers.Address -contains $serverDevice.Address) -and ($serverPeers.Address -contains $clientDevice.Address)
+            }
+        }
+        $startRead = {
+            param([string] $OperationId)
+            Invoke-LapisAction -SerialNumber $clientDevice.SerialNumber -Action 'read-byte' -Extras {
+                New-AdbBundlePair -Key 'address' -String $serverDevice.Address
+                New-AdbBundlePair -Key 'operationId' -String $OperationId
+            }
+        }
+        $waitForReadLog = {
+            param([string] $Message)
+            Wait-LapisCondition -Description $Message -Check {
+                [bool](Get-AdbLogcat -SerialNumber $clientDevice.SerialNumber -FilteredTag 'MainTestingActivity' `
+                    -ExitAfterDump -Pattern $Message | Select-String -SimpleMatch $Message)
+            }
+        }
+        & $connect
+        $operationId = (New-Guid).Guid
+        & $startRead $operationId
+        & $waitForReadLog "Read $operationId started"
+        try
+        {
+            Disable-AdbBluetooth -SerialNumber $clientDevice.SerialNumber
+            & $waitForReadLog "Read $operationId finished: closed"
+            Wait-LapisCondition -Description 'both phones to release the old connection' -Check {
+                $clientPeers = Get-LapisConnectedDevices -SerialNumber $clientDevice.SerialNumber
+                $serverPeers = Get-LapisConnectedDevices -SerialNumber $serverDevice.SerialNumber
+                ($clientPeers.Address -notcontains $serverDevice.Address) -and ($serverPeers.Address -notcontains $clientDevice.Address)
+            }
+        }
+        finally
+        {
+            Enable-AdbBluetooth -SerialNumber $clientDevice.SerialNumber
+            Wait-LapisCondition -Description 'Bluetooth to turn back on' -Check {
+                (Get-LapisBluetoothState -SerialNumber $clientDevice.SerialNumber) -eq 'ON'
+            }
+        }
+        & $connect
+        $operationId = (New-Guid).Guid
+        & $startRead $operationId
+        & $waitForReadLog "Read $operationId started"
+        Send-LapisData -SerialNumber $serverDevice.SerialNumber -Address $clientDevice.Address -ByteArray @(42)
+        & $waitForReadLog "Read $operationId finished: received 42"
+        Disconnect-LapisDevice -SerialNumber $clientDevice.SerialNumber -Address $serverDevice.Address
+    }
+}
+else
+{
+    Write-Host "The automatic radio-off test requires an Android 13 or newer client." -ForegroundColor Yellow
+}
 
 Read-Host "Press enter to exit..."

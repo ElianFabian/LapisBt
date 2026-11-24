@@ -19,12 +19,13 @@ On top of this robust foundation, LapisBt provides a type-safe Remote Procedure 
 
 ## Installation
 
-Add it in your root `settings.gradle.kts` at the end of repositories:
+Add JitPack to the dependency repositories in your root `settings.gradle.kts`.
 
 ```kotlin
-allprojects {
+dependencyResolutionManagement {
     repositories {
-        ...
+        google()
+        mavenCentral()
         maven { url = uri("https://jitpack.io") }
     }
 }
@@ -64,44 +65,58 @@ The RPC layer allows you to define a Kotlin interface and call its methods on a 
 ### 1. Core Bluetooth Usage (`LapisBt`)
 
 #### Initialization and State Observation
+
+Run the observers in a scope owned by your screen or service, such as `viewModelScope` in a ViewModel. The examples use `scope` for that scope.
+
 ```kotlin
 val lapisBt = LapisBt.newInstance(context)
 
 // Observe Bluetooth state (On, Off, etc.)
-lapisBt.state.collect { state ->
-    println("Bluetooth state: $state")
+scope.launch {
+    lapisBt.state.collect { state ->
+        println("Bluetooth state: $state")
+    }
 }
 
 // Observe events like connections, disconnections, and scans
-lapisBt.events.collect { event ->
-    when (event) {
-        is LapisBt.Event.OnDeviceConnected -> println("Connected to: ${event.device.name}")
-        is LapisBt.Event.OnDeviceDisconnected -> println("Disconnected from: ${event.device.name}")
-        else -> Unit
+scope.launch {
+    lapisBt.events.collect { event ->
+        when (event) {
+            is LapisBt.Event.OnDeviceConnected -> println("Connected to: ${event.device.name}")
+            is LapisBt.Event.OnDeviceDisconnected -> println("Disconnected from: ${event.device.name}")
+            else -> Unit
+        }
     }
 }
 ```
 
 #### Scanning and Connecting
 ```kotlin
-// Start scanning for devices
-lapisBt.startScan()
-
-// Observe scanned devices
-lapisBt.scannedDevices.collect { devices ->
-    devices.forEach { scanned ->
-        println("Found device: ${scanned.device.name} (${scanned.rssi} dBm)")
+val scanObserver = scope.launch {
+    lapisBt.scannedDevices.collect { devices ->
+        devices.forEach { scanned ->
+            println("Found device: ${scanned.device.name} (${scanned.rssi} dBm)")
+        }
     }
 }
+lapisBt.startScan()
 
-// Connect to a device
-val result = lapisBt.connectToDevice(deviceAddress, serviceUuid)
-if (result is LapisBt.ConnectionResult.ConnectionEstablished) {
-    println("Successfully connected!")
+// Run this block when the user selects deviceAddress from the scan results.
+// The remote device must be listening with the same serviceUuid.
+scope.launch {
+    lapisBt.stopScan()
+    scanObserver.cancel()
+    val result = lapisBt.connectToDevice(deviceAddress, serviceUuid)
+    if (result is LapisBt.ConnectionResult.ConnectionEstablished) {
+        println("Successfully connected!")
+    }
 }
 ```
 
 #### Sending and Receiving Data
+
+Use these calls from a coroutine after connecting.
+
 ```kotlin
 // Send data to a connected device
 lapisBt.sendData(deviceAddress) { outputStream ->
@@ -112,8 +127,10 @@ lapisBt.sendData(deviceAddress) { outputStream ->
 lapisBt.receiveData(deviceAddress) { inputStream ->
     val buffer = ByteArray(1024)
     val bytesRead = inputStream.read(buffer)
-    val message = String(buffer, 0, bytesRead)
-    println("Received: $message")
+    if (bytesRead > 0) {
+        val message = String(buffer, 0, bytesRead)
+        println("Received: $message")
+    }
 }
 ```
 
@@ -139,6 +156,8 @@ interface MyService {
 #### 2. Implement and Register the Server
 
 ```kotlin
+import com.elianfabian.lapisbt_rpc.registerBluetoothServerService
+
 class MyServiceServer : MyService {
 
     override suspend fun greet(name: String) = "Hello, $name!"
@@ -156,16 +175,27 @@ lapisBtRpc.registerBluetoothServerService<MyService>(
     deviceAddress = remoteDeviceAddress,
     server = MyServiceServer(),
 )
+
+scope.launch {
+    lapisBt.startBluetoothServer("MyService", serviceUuid)
+}
 ```
 
 #### 3. Call from the Client
 
 ```kotlin
-val service = lapisBtRpc.getOrCreateBluetoothClientService<MyService>(remoteDeviceAddress)
+import com.elianfabian.lapisbt_rpc.getOrCreateBluetoothClientService
 
-val greeting = service.greet("Lapis")
-service.sensorData().collect { value ->
-    println("Received: $value")
+scope.launch {
+    val result = lapisBt.connectToDevice(remoteDeviceAddress, serviceUuid)
+    if (result is LapisBt.ConnectionResult.ConnectionEstablished) {
+        val service = lapisBtRpc.getOrCreateBluetoothClientService<MyService>(remoteDeviceAddress)
+        val greeting = service.greet("Lapis")
+        println(greeting)
+        service.sensorData().collect { value ->
+            println("Received: $value")
+        }
+    }
 }
 ```
 
@@ -179,6 +209,15 @@ service.sensorData().collect { value ->
   // Or use automatic ECDH key exchange:
   lapisBtRpc.setEncryption(deviceAddress, LapisEncryption.automatic())
   ```
+
+## Testing
+
+Run the unit suites with `./gradlew :lapisbt:testDebugUnitTest :lapisbt-rpc:testDebugUnitTest`.
+
+On Windows, connect two physical Android phones to ADB and set `PowerAdbPath` to your local PowerAdb module. Use test phones that can be unpaired and reconnected during the run.
+
+- [Core harness](lapisbt-testing/LapisTests.tests.ps1) checks scanning, connection and byte transfer. With an Android 13 or newer client, it also turns that phone's Bluetooth off during a read, turns it back on, and verifies byte transfer after reconnecting.
+- [RPC harness](lapisbt-rpc-testing/RpcTesting.ps1) checks unary calls, streams in both directions, and a new call after reconnecting.
 
 ## License
 

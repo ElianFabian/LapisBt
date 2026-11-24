@@ -23,6 +23,9 @@ class RpcTestingBroadcastReceiver : BroadcastReceiver() {
 			"get-connected-devices" -> {
 				gson.toJson(lapisBt.connectedDevices.value.map { it.address.value })
 			}
+			"get-activeBluetoothServersUuids" -> {
+				gson.toJson(lapisBt.activeBluetoothServersUuids.value)
+			}
 			"get-last-rpc-result" -> {
 				MainRpcTestingActivity.lastRpcResult.value ?: "null"
 			}

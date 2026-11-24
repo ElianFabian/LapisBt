@@ -178,6 +178,19 @@ class MainTestingActivity : AppCompatActivity() {
 					}
 				}
 			}
+			"read-byte" -> {
+				val address = BluetoothDevice.Address(intent.getStringExtra("address") ?: return)
+				val operationId = intent.getStringExtra("operationId") ?: return
+				lifecycleScope.launch {
+					var value = -1
+					val read = lapisBt.receiveData(address) { stream ->
+						Log.i(TAG, "Read $operationId started")
+						value = stream.read()
+					}
+					val result = if (read && value >= 0) "received $value" else "closed"
+					Log.i(TAG, "Read $operationId finished: $result")
+				}
+			}
 		}
 	}
 

@@ -1,3 +1,56 @@
+function Build-LapisTestApk
+{
+    param([Parameter(Mandatory)][string] $Module)
+
+    $repoRoot = Split-Path -Parent $PSScriptRoot
+    Push-Location -LiteralPath $repoRoot
+    try
+    {
+        & ./gradlew.bat ":${Module}:assembleDebug" --quiet | Out-Host
+        if ($LASTEXITCODE -ne 0)
+        {
+            throw "Gradle failed to assemble $Module (exit code $LASTEXITCODE)."
+        }
+        return (Get-Item -LiteralPath "$Module/build/outputs/apk/debug/$Module-debug.apk" -ErrorAction Stop).FullName
+    }
+    finally
+    {
+        Pop-Location
+    }
+}
+
+function Get-LapisPhysicalTestDevices
+{
+    $devices = & adb devices
+    if ($LASTEXITCODE -ne 0) { throw "Could not list devices connected to ADB." }
+
+    foreach ($device in $devices)
+    {
+        if ($device -match '^([^\s]+)\s+device(?:\s|$)' -and $Matches[1] -notlike 'emulator-*')
+        {
+            $Matches[1]
+        }
+    }
+}
+
+function Wait-LapisCondition
+{
+    param(
+        [Parameter(Mandatory)][string] $Description,
+        [Parameter(Mandatory)][scriptblock] $Check,
+        [int] $TimeoutSeconds = 25
+    )
+
+    $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
+    do
+    {
+        if (& $Check) { return }
+        Start-Sleep -Milliseconds 250
+    }
+    while ($elapsed.Elapsed.TotalSeconds -lt $TimeoutSeconds)
+    throw "Timed out waiting for $Description."
+}
+
 function Fail($message)
 {
     Write-Error $message
