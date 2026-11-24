@@ -19,6 +19,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
@@ -155,6 +156,32 @@ class LapisBtRpcRegularTest {
 			assertThat(failure?.message).isEqualTo("Test handler failed")
 			assertThat(client.noParamWithReturn()).isEqualTo("Hello")
 		}
+	}
+
+	@Test
+	fun `return flow delivers emitted values before a remote error`() = runTest(timeout = 5.seconds) {
+		setupConnection()
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+		val received = mutableListOf<Int>()
+
+		val failure = runCatching { client.failingFlow(emitFirst = true).toList(received) }.exceptionOrNull()
+
+		assertThat(received).containsExactly(42)
+		assertThat(failure).isInstanceOf(LapisRemoteException::class.java)
+		assertThat(failure?.message).isEqualTo("Test stream failed")
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+	}
+
+	@Test
+	fun `throwing before returning a flow fails the collector`() = runTest(timeout = 5.seconds) {
+		setupConnection()
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+
+		val failure = runCatching { client.failingFlow(emitFirst = false).toList() }.exceptionOrNull()
+
+		assertThat(failure).isInstanceOf(LapisRemoteException::class.java)
+		assertThat(failure?.message).isEqualTo("Test stream failed")
+		assertThat(client.noParamWithReturn()).isEqualTo("Hello")
 	}
 
 	@Test
@@ -296,6 +323,9 @@ interface RegularService {
 	@LapisMethod("fail")
 	suspend fun fail(@LapisParam("suspendFirst") suspendFirst: Boolean)
 
+	@LapisMethod("failingFlow")
+	fun failingFlow(@LapisParam("emitFirst") emitFirst: Boolean): Flow<Int>
+
 	@LapisMethod("withParams")
 	suspend fun withParams(
 		@LapisParam("a")
@@ -349,6 +379,14 @@ class RegularServiceImpl : RegularService {
 	override suspend fun fail(suspendFirst: Boolean) {
 		if (suspendFirst) delay(1.milliseconds)
 		error("Test handler failed")
+	}
+
+	override fun failingFlow(emitFirst: Boolean): Flow<Int> {
+		if (!emitFirst) error("Test stream failed")
+		return flow {
+			emit(42)
+			error("Test stream failed")
+		}
 	}
 
 	override suspend fun withParams(a: Int, b: String): Int = a + b.length

@@ -6,7 +6,6 @@ import com.elianfabian.lapisbt.logger.LapisLogger.Companion.error
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.verbose
 import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.lapisbt_rpc.LapisRequestInfoContext
-import com.elianfabian.lapisbt_rpc.exception.LocalException
 import com.elianfabian.lapisbt_rpc.exception.RemoteCancellationException
 import com.elianfabian.lapisbt_rpc.getLapisRequestInfo
 import com.elianfabian.lapisbt_rpc.method_adapter.BluetoothDeviceRpc
@@ -15,6 +14,7 @@ import com.elianfabian.lapisbt_rpc.method_adapter.LapisServerService
 import com.elianfabian.lapisbt_rpc.model.LapisRequest
 import com.elianfabian.lapisbt_rpc.util.getFlowReturnType
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -25,11 +25,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.cancellation.CancellationException
@@ -48,6 +49,7 @@ internal class FlowMethodAdapter(
 	private val _activeServerJobs = ConcurrentHashMap<Int, Job>()
 
 	private val _flowEnd = Any()
+	private data class FlowFailure(val cause: Throwable)
 
 
 	override fun dispose() {
@@ -87,42 +89,47 @@ internal class FlowMethodAdapter(
 		return callbackFlow {
 			_pendingChannelsByRequestId[requestId] = this@callbackFlow
 
-			bluetoothDeviceRpc.sendRequest(
-				requestId = requestId,
-				serviceInterface = serviceInterface,
-				method = method,
-				args = args,
-			)
-
-			awaitClose {
+			try {
+				bluetoothDeviceRpc.sendRequest(
+					requestId = requestId,
+					serviceInterface = serviceInterface,
+					method = method,
+					args = args,
+				)
+				awaitClose()
+			}
+			finally {
 				logger.debug(TAG) {
 					"FlowMethodAdapter: Flow collection for request $requestId (${method.name}) is closing (isActive=$isActive)"
 				}
-				_pendingChannelsByRequestId.remove(requestId)
-				_scope.launch {
-					try {
-						bluetoothDeviceRpc.cancel(requestId = requestId)
-					}
-					catch (e: Exception) {
-						logger.error(TAG, e) {
-							"Failed to send cancellation for $requestId"
+				if (_pendingChannelsByRequestId.remove(requestId, this@callbackFlow)) {
+					_scope.launch {
+						try {
+							bluetoothDeviceRpc.cancel(requestId = requestId)
+						}
+						catch (e: Exception) {
+							logger.error(TAG, e) {
+								"Failed to send cancellation for $requestId"
+							}
 						}
 					}
 				}
 			}
 		}
 			.buffer(capacity = Int.MAX_VALUE)
+			.catch { emit(FlowFailure(it)) }
 			.shareIn(
 				scope = _scope,
 				started = SharingStarted.WhileSubscribed(stopTimeoutMillis = 0),
 				replay = 0,
 			).transformWhile { value ->
-				if (value === _flowEnd) {
-					false
-				}
-				else {
-					emit(value)
-					true
+				when {
+					value === _flowEnd -> false
+					value is FlowFailure -> throw value.cause
+					else -> {
+						emit(value)
+						true
+					}
 				}
 			}
 	}
@@ -133,71 +140,36 @@ internal class FlowMethodAdapter(
 			"FlowMethodAdapter: Handling incoming Flow request for ${getLapisRequestInfo()}"
 		}
 
-		val job = _scope.launch(LapisRequestInfoContext(getLapisRequestInfo())) {
+		val job = _scope.launch(LapisRequestInfoContext(getLapisRequestInfo()), start = CoroutineStart.LAZY) {
 			try {
 				val flow = server.invokeMethod() as Flow<Any?>
-
-				flow
-					.onCompletion { throwable ->
-						when (throwable) {
-							null -> {
-								_activeServerJobs.remove(request.requestId)
-							}
-							is RemoteCancellationException -> {
-								// no-op
-							}
-							is CancellationException -> {
-								_scope.launch {
-									try {
-										bluetoothDeviceRpc.cancel(requestId = request.requestId)
-									}
-									catch (e: Exception) {
-										logger.error(TAG, e) {
-											"Failed to send cancellation for ${request.requestId}"
-										}
-									}
-								}
-							}
-							is LocalException -> {
-								throw throwable.cause!!
-							}
-							else -> {
-								_scope.launch {
-									try {
-										bluetoothDeviceRpc.sendErrorMessage(
-											requestId = request.requestId,
-											message = throwable.message.toString(),
-										)
-									}
-									catch (e: Exception) {
-										logger.error(TAG, e) {
-											"Failed to send error message for ${request.requestId}"
-										}
-									}
-								}
-							}
-						}
-					}
-					.collect { value ->
-						bluetoothDeviceRpc.sendResult(
-							requestId = request.requestId,
-							result = value,
-						)
-
-						logger.debug(TAG) {
-							"FlowMethodAdapter: Emitting value for request ${request.requestId} (isActive=${coroutineContext.isActive})"
-						}
-					}
+				flow.collect { value ->
+					bluetoothDeviceRpc.sendResult(requestId = request.requestId, result = value)
+				}
 				bluetoothDeviceRpc.sendEnd(requestId = request.requestId)
 			}
 			catch (e: Exception) {
-				logger.error(TAG, e) {
-					"Error processing Flow request ${request.requestId}: ${e.message}"
+				val failure = if (e is InvocationTargetException) e.targetException else e
+				if (failure is CancellationException && !isActive) throw failure
+				logger.error(TAG, failure) {
+					"Error processing Flow request ${request.requestId}: ${failure.message}"
+				}
+				try {
+					bluetoothDeviceRpc.sendErrorMessage(request.requestId, failure.message ?: "Remote handler failed")
+				}
+				catch (cancellation: CancellationException) {
+					throw cancellation
+				}
+				catch (sendFailure: Exception) {
+					logger.error(TAG, sendFailure) { "Failed to send error for request ${request.requestId}" }
 				}
 			}
 		}
 
 		_activeServerJobs[request.requestId] = job
+		job.invokeOnCompletion {
+			_activeServerJobs.remove(request.requestId, job)
+		}
 
 		job.join()
 	}
