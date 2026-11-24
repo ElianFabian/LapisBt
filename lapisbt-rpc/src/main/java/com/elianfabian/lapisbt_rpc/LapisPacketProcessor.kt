@@ -11,6 +11,8 @@ import com.elianfabian.lapisbt_rpc.util.CompressionUtil
 import com.elianfabian.lapisbt_rpc.util.readNBytesCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
@@ -106,7 +108,7 @@ internal class DefaultLapisPacketProcessor(
 	private val _remoteCompletePacketChannel = Channel<CompleteBluetoothPacket>(capacity = 1)
 	override val remoteCompletePackets get() = _remoteCompletePacketChannel
 
-	private val _pendingPacketToSendChannel = Channel<BluetoothPacket>(capacity = 1)
+	private val _pendingPacketToSendChannel = Channel<OutgoingPacket>(capacity = 1)
 
 	private val _nextPacketId = AtomicInteger(0)
 
@@ -137,10 +139,7 @@ internal class DefaultLapisPacketProcessor(
 			if (_isDisposed) {
 				break
 			}
-			serializePacket(
-				stream = stream,
-				packet = packetToSend,
-			)
+			writePacket(stream, packetToSend)
 		}
 	}
 
@@ -236,41 +235,17 @@ internal class DefaultLapisPacketProcessor(
 		}
 
 		require(actualPayload.size <= MAX_WIRE_PAYLOAD_BYTES) { "Encoded RPC payload exceeds $MAX_WIRE_PAYLOAD_BYTES bytes" }
-		val firstFragmentPayloadSize = minOf(actualPayload.size, FIRST_FRAGMENT_PAYLOAD_CAPACITY)
-		val numberOfFragments = continuationCount(actualPayload.size)
-
-		val firstFragment = BluetoothPacket.FirstFragment(
+		val packet = OutgoingPacket(
 			packetId = packetId,
 			type = type,
-			length = numberOfFragments,
 			compressed = compressed,
 			encrypted = encrypted,
 			originalPayloadSize = payload.size,
-			actualPayloadSize = actualPayload.size,
-			payload = actualPayload.copyOfRange(0, firstFragmentPayloadSize),
+			payload = if (actualPayload === payload) payload.copyOf() else actualPayload,
 		)
-		logger.verbose(TAG) {
-			"Fragment queued for transmission: $firstFragment"
-		}
-		_pendingPacketToSendChannel.send(firstFragment)
-
-		for (index in 0 until numberOfFragments) {
-			val start = firstFragmentPayloadSize + (index * FRAGMENT_PAYLOAD_CAPACITY)
-			val end = minOf(start + FRAGMENT_PAYLOAD_CAPACITY, actualPayload.size)
-			val fragment = BluetoothPacket.Fragment(
-				packetId = packetId,
-				index = index,
-				payload = actualPayload.copyOfRange(start, end).also {
-					logger.verbose(TAG) {
-						"Fragmentation: index $index, size ${it.size}"
-					}
-				}
-			)
-			logger.verbose(TAG) {
-				"Fragment queued for transmission: $fragment"
-			}
-			_pendingPacketToSendChannel.send(fragment)
-		}
+		// A caller can cancel while waiting for the queue, without leaving any fragments behind.
+		currentCoroutineContext().ensureActive()
+		_pendingPacketToSendChannel.send(packet)
 	}
 
 	override fun dispose() {
@@ -282,9 +257,44 @@ internal class DefaultLapisPacketProcessor(
 		}
 		_isDisposed = true
 		_remoteCompletePacketChannel.close()
-		_pendingPacketToSendChannel.close()
+		_pendingPacketToSendChannel.cancel()
 	}
 
+	private class OutgoingPacket(
+		val packetId: Int,
+		val type: Byte,
+		val compressed: Boolean,
+		val encrypted: Boolean,
+		val originalPayloadSize: Int,
+		val payload: ByteArray,
+	)
+
+	private suspend fun writePacket(stream: OutputStream, packet: OutgoingPacket) {
+		val payload = packet.payload
+		val firstFragmentSize = minOf(payload.size, FIRST_FRAGMENT_PAYLOAD_CAPACITY)
+		val continuations = continuationCount(payload.size)
+		serializePacket(stream, BluetoothPacket.FirstFragment(
+			packetId = packet.packetId,
+			type = packet.type,
+			length = continuations,
+			compressed = packet.compressed,
+			encrypted = packet.encrypted,
+			originalPayloadSize = packet.originalPayloadSize,
+			actualPayloadSize = payload.size,
+			payload = payload.copyOfRange(0, firstFragmentSize),
+		))
+		for (index in 0 until continuations) {
+			if (_isDisposed) return
+			currentCoroutineContext().ensureActive()
+			val start = firstFragmentSize + index * FRAGMENT_PAYLOAD_CAPACITY
+			val end = minOf(start + FRAGMENT_PAYLOAD_CAPACITY, payload.size)
+			serializePacket(stream, BluetoothPacket.Fragment(
+				packetId = packet.packetId,
+				index = index,
+				payload = payload.copyOfRange(start, end),
+			))
+		}
+	}
 
 	private fun serializePacket(stream: OutputStream, packet: BluetoothPacket) {
 		val outputBuffer = ByteArray(BLUETOOTH_PACKET_LENGTH)

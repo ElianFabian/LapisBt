@@ -11,6 +11,8 @@ import com.elianfabian.lapisbt_rpc.serializer.LapisPacketSerializer
 import com.elianfabian.lapisbt_rpc.util.CompressionUtil
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -122,6 +124,57 @@ class LapisPacketProcessorTest {
 			}
 		}
 		finally {
+			receiver.dispose()
+		}
+	}
+
+	@Test
+	fun `cancellation under send backpressure keeps committed packets whole`() = runBlocking {
+		val sender = DefaultLapisPacketProcessor(LapisLogger.Silent)
+		val receiver = DefaultLapisPacketProcessor(LapisLogger.Silent)
+		val fragmentedPayload = ByteArray(800) { it.toByte() }
+		val laterPayload = byteArrayOf(99)
+		val request = CompleteBluetoothPacket.Type.Request
+		val response = CompleteBluetoothPacket.Type.Response
+		val written = CompletableDeferred<ByteArray>()
+		val output = object : ByteArrayOutputStream() {
+			override fun write(bytes: ByteArray, offset: Int, length: Int) {
+				super.write(bytes, offset, length)
+				if (ByteBuffer.wrap(bytes, offset, length).int == 2) {
+					written.complete(toByteArray())
+				}
+			}
+		}
+
+		try {
+			withTimeout(5_000) {
+				// Fill the send queue before opening the writer so any partial enqueue is observable.
+				launch(start = CoroutineStart.UNDISPATCHED) {
+					sender.sendPacketData(request.byteValue, fragmentedPayload, emptyList())
+				}.cancelAndJoin()
+				launch(start = CoroutineStart.UNDISPATCHED) {
+					sender.sendPacketData(request.byteValue, fragmentedPayload, emptyList())
+				}.cancelAndJoin()
+
+				val writer = launch { sender.sendData(output) }
+				sender.sendPacketData(response.byteValue, laterPayload, emptyList())
+				val wireBytes = written.await()
+				writer.cancelAndJoin()
+
+				val reader = launch { receiver.receiveData(wireBytes.inputStream()) }
+				val committed = receiver.remoteCompletePackets.receive()
+				assertThat(committed.packetId).isEqualTo(0)
+				assertThat(committed.type).isEqualTo(request)
+				assertThat(committed.payloadStream.readBytes()).isEqualTo(fragmentedPayload)
+				val later = receiver.remoteCompletePackets.receive()
+				assertThat(later.packetId).isEqualTo(2)
+				assertThat(later.type).isEqualTo(response)
+				assertThat(later.payloadStream.readBytes()).isEqualTo(laterPayload)
+				reader.join()
+			}
+		}
+		finally {
+			sender.dispose()
 			receiver.dispose()
 		}
 	}
