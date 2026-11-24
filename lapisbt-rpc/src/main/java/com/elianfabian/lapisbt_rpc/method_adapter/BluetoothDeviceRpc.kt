@@ -134,33 +134,6 @@ internal class BluetoothDeviceRpc(
 			"$deviceAddress: Starting..."
 		}
 		_scope.launch {
-			lapisBt.events.collect { event ->
-				when (event) {
-					is LapisBt.Event.OnDeviceDisconnected -> {
-						if (event.device.address != deviceAddress) {
-							return@collect
-						}
-
-						_pendingClientMethodByRequestId.forEach { (_, method) ->
-							val adapter = getMethodAdapter(method)
-
-							adapter.onDeviceDisconnected(deviceAddress)
-						}
-						_pendingServerMethodByRequestId.forEach { (_, method) ->
-							val adapter = getMethodAdapter(method)
-
-							adapter.onDeviceDisconnected(deviceAddress)
-						}
-
-						logger.debug(TAG) {
-							"$deviceAddress: instance disconnected"
-						}
-					}
-					else -> Unit
-				}
-			}
-		}
-		_scope.launch {
 			while (isActive && !_isDisposed) {
 				try {
 					lapisBt.sendData(deviceAddress) { stream ->
@@ -293,7 +266,7 @@ internal class BluetoothDeviceRpc(
 			}
 		}
 
-		if (lapisBt.getRemoteDevice(deviceAddress).connectionState != BluetoothDevice.ConnectionState.Connected) {
+		if (_isDisposed || lapisBt.getRemoteDevice(deviceAddress).connectionState != BluetoothDevice.ConnectionState.Connected) {
 			// TODO: Maybe we could add a configuration so we can choose to whether suspend or throw an exception
 			throw DeviceNotConnectedException(deviceAddress)
 		}
@@ -458,10 +431,6 @@ internal class BluetoothDeviceRpc(
 		}
 		interceptor.interceptOutgoingCancellation(deviceAddress = deviceAddress, requestId = requestId)
 		sendPacket(LapisRpcPacket.Cancellation(requestId))
-	}
-
-	fun dispose() {
-		internalDispose()
 	}
 
 	fun setEncryption(encryption: LapisEncryption?) {
@@ -1171,7 +1140,7 @@ internal class BluetoothDeviceRpc(
 		return _returnTypeAdapters.firstOrNull { it.shouldIntercept(method) } ?: error("No adapter found for method: $method")
 	}
 
-	private fun internalDispose() {
+	fun dispose(cause: CancellationException = CancellationException("RPC connection to '$deviceAddress' closed")) {
 		if (!_disposed.compareAndSet(false, true)) {
 			return
 		}
@@ -1180,16 +1149,17 @@ internal class BluetoothDeviceRpc(
 			"$deviceAddress: Disposing instance (hash: ${hashCode()})..."
 		}
 		synchronized(_handshakeLock) {
-			_handshake?.sent?.cancel()
-			_handshake?.ready?.completeExceptionally(CancellationException("RPC connection closed"))
+			_handshake?.sent?.cancel(cause)
+			_handshake?.ready?.completeExceptionally(cause)
 		}
 		packetProcessor.dispose()
 
-		_scope.cancel()
+		_scope.cancel(cause)
 
-		_returnTypeAdapters.forEach { it.dispose() }
+		_returnTypeAdapters.forEach { it.dispose(cause) }
 		_pendingClientMethodByRequestId.clear()
 		_pendingServerMethodByRequestId.clear()
+		_pendingFlowParameterChannelsById.values.forEach { it.close(cause) }
 		_pendingFlowParameterChannelsById.clear()
 		_pendingFlowParameterById.clear()
 		_pendingFlowParameterJobById.clear()

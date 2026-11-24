@@ -18,6 +18,7 @@ import java.lang.reflect.Method
 import java.lang.reflect.Proxy
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.reflect.KClass
 
 internal class LapisBtRpcImpl(
@@ -323,7 +324,7 @@ internal class LapisBtRpcImpl(
 			_bluetoothClientServicesByAddress.remove(deviceAddress)
 			_bluetoothDeviceRpcByAddress.remove(deviceAddress)
 		}
-		bridge?.dispose()
+		bridge?.dispose(CancellationException("Device '$deviceAddress' disconnected"))
 	}
 
 	private fun checkIsNotDisposed() {

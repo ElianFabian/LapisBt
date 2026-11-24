@@ -48,21 +48,10 @@ internal class SuspendMethodAdapter(
 	private val _activeServerJobs = ConcurrentHashMap<Int, Job>()
 
 
-	override fun dispose() {
-		val message = "Adapter for device '$deviceAddress' is being disposed"
-
-		logger.verbose(TAG) {
-			message
-		}
-
-		_scope.cancel(CancellationException(message))
-
-		_activeServerJobs.forEach { (_, job) ->
-			job.cancel(CancellationException(message))
-		}
+	override fun dispose(cause: CancellationException) {
+		_scope.cancel(cause)
 		_activeServerJobs.clear()
-
-		failPendingCalls(CancellationException(message))
+		failPendingCalls(cause)
 	}
 
 	override fun getOutputType(method: Method): KClass<*> {
@@ -211,19 +200,6 @@ internal class SuspendMethodAdapter(
 			"onErrorMessage($throwable)"
 		}
 		_pendingContinuationsByRequestId.remove(requestId)?.resumeWithException(throwable)
-	}
-
-	override fun onDeviceDisconnected(deviceAddress: BluetoothDevice.Address) {
-		logger.error(TAG) {
-			"onDeviceDisconnected(${_pendingContinuationsByRequestId.size})"
-		}
-		failPendingCalls(CancellationException("Device '$deviceAddress' disconnected"))
-
-		val jobs = _activeServerJobs.values.toList()
-		_activeServerJobs.clear()
-		jobs.forEach {
-			it.cancel(CancellationException("Device '$deviceAddress' disconnected"))
-		}
 	}
 
 	override suspend fun onAllRequestsFailed(throwable: Throwable) {

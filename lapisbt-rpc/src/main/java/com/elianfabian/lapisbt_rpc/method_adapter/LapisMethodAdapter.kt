@@ -1,8 +1,8 @@
 package com.elianfabian.lapisbt_rpc.method_adapter
 
-import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.lapisbt_rpc.model.LapisRequest
 import java.lang.reflect.Method
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.reflect.KClass
 
 internal interface LapisMethodAdapter {
@@ -31,9 +31,7 @@ internal interface LapisMethodAdapter {
 
 	fun onErrorMessage(requestId: Int, throwable: Throwable)
 
-	fun onDeviceDisconnected(deviceAddress: BluetoothDevice.Address)
-
 	suspend fun onAllRequestsFailed(throwable: Throwable)
 
-	fun dispose()
+	fun dispose(cause: CancellationException)
 }

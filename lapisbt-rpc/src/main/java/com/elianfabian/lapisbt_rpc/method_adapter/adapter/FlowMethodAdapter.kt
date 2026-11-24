@@ -13,6 +13,7 @@ import com.elianfabian.lapisbt_rpc.method_adapter.LapisMethodAdapter
 import com.elianfabian.lapisbt_rpc.method_adapter.LapisServerService
 import com.elianfabian.lapisbt_rpc.model.LapisRequest
 import com.elianfabian.lapisbt_rpc.util.getFlowReturnType
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +27,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.isActive
@@ -50,20 +53,13 @@ internal class FlowMethodAdapter(
 
 	private val _flowEnd = Any()
 	private data class FlowFailure(val cause: Throwable)
+	private val _connectionClosed = CompletableDeferred<FlowFailure>()
 
 
-	override fun dispose() {
-		val message = "Adapter for device '$deviceAddress' is being disposed"
-
-		logger.verbose(TAG) {
-			message
-		}
-
-		_scope.cancel(CancellationException(message))
-
-		_activeServerJobs.forEach { (_, job) ->
-			job.cancel(CancellationException(message))
-		}
+	override fun dispose(cause: CancellationException) {
+		_connectionClosed.complete(FlowFailure(cause))
+		finishPendingFlows(cause)
+		_scope.cancel(cause)
 		_activeServerJobs.clear()
 	}
 
@@ -86,7 +82,7 @@ internal class FlowMethodAdapter(
 		// to immediately stop receiving values when the collection is canceled
 		// The user of this library can call the "shareIn(...)" operator again and set the parameters
 		// according to their needs
-		return callbackFlow {
+		val sharedValues = callbackFlow {
 			_pendingChannelsByRequestId[requestId] = this@callbackFlow
 
 			try {
@@ -122,7 +118,10 @@ internal class FlowMethodAdapter(
 				scope = _scope,
 				started = SharingStarted.WhileSubscribed(stopTimeoutMillis = 0),
 				replay = 0,
-			).transformWhile { value ->
+			)
+		// A SharedFlow keeps its collectors alive after the sharing scope stops.
+		return merge(sharedValues, flow { emit(_connectionClosed.await()) })
+			.transformWhile { value ->
 				when {
 					value === _flowEnd -> false
 					value is FlowFailure -> throw value.cause
@@ -209,26 +208,8 @@ internal class FlowMethodAdapter(
 		_pendingChannelsByRequestId.remove(requestId)?.close(throwable)
 	}
 
-	override fun onDeviceDisconnected(deviceAddress: BluetoothDevice.Address) {
-		val channels = _pendingChannelsByRequestId.values.toList()
-		_pendingChannelsByRequestId.clear()
-		channels.forEach {
-			it.close(CancellationException("Device '$deviceAddress' disconnected"))
-		}
-
-		val jobs = _activeServerJobs.values.toList()
-		_activeServerJobs.clear()
-		jobs.forEach {
-			it.cancel(CancellationException("Device '$deviceAddress' disconnected"))
-		}
-	}
-
 	override suspend fun onAllRequestsFailed(throwable: Throwable) {
-		val channels = _pendingChannelsByRequestId.values.toList()
-		_pendingChannelsByRequestId.clear()
-		channels.forEach {
-			it.close(throwable)
-		}
+		finishPendingFlows(throwable)
 
 		val jobs = _activeServerJobs.values.toList()
 		_activeServerJobs.clear()
@@ -237,6 +218,13 @@ internal class FlowMethodAdapter(
 		}
 	}
 
+	private fun finishPendingFlows(cause: Throwable) {
+		_pendingChannelsByRequestId.forEach { (requestId, channel) ->
+			if (_pendingChannelsByRequestId.remove(requestId, channel)) {
+				channel.close(cause)
+			}
+		}
+	}
 
 	companion object {
 		private val TAG = FlowMethodAdapter::class.simpleName!!

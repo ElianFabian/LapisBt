@@ -10,16 +10,21 @@ import com.elianfabian.lapisbt.simulated.SimulatedBluetoothEnvironment
 import com.elianfabian.lapisbt_rpc.annotation.LapisMethod
 import com.elianfabian.lapisbt_rpc.annotation.LapisParam
 import com.elianfabian.lapisbt_rpc.annotation.LapisRpc
+import com.elianfabian.lapisbt_rpc.exception.DeviceNotConnectedException
 import com.elianfabian.lapisbt_rpc.exception.LapisRemoteException
 import com.elianfabian.lapisbt_rpc.serializer.LapisSerializer
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.toList
@@ -179,6 +184,41 @@ class LapisBtRpcRegularTest {
 	}
 
 	@Test
+	fun `disconnect terminates active unary calls and return flow collectors`() = runTest(timeout = 6.seconds) {
+		setupConnection()
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+		val streamStarted = CompletableDeferred<Unit>()
+		val unaryCall = async { runCatching { client.holdCall() }.exceptionOrNull() }
+		val streamCall = async {
+			runCatching { client.holdStream().onEach { streamStarted.complete(Unit) }.toList() }.exceptionOrNull()
+		}
+		serviceImpl.holdCallStarted.await()
+		streamStarted.await()
+
+		assertThat(phone.lapisBt.disconnectFromDevice(peripheral.address)).isTrue()
+
+		assertThat(unaryCall.await()).isInstanceOf(CancellationException::class.java)
+		assertThat(streamCall.await()).isInstanceOf(CancellationException::class.java)
+		serviceImpl.holdCallFinished.await()
+		serviceImpl.holdStreamFinished.await()
+	}
+
+	@Test
+	fun `disposing RPC terminates an already collecting return flow`() = runTest(timeout = 6.seconds) {
+		setupConnection()
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+		val streamStarted = CompletableDeferred<Unit>()
+		val call = async {
+			runCatching { client.holdStream().onEach { streamStarted.complete(Unit) }.toList() }.exceptionOrNull()
+		}
+		streamStarted.await()
+
+		phoneRpc.dispose()
+
+		assertThat(call.await()).isInstanceOf(CancellationException::class.java)
+	}
+
+	@Test
 	fun `throwing suspend handler returns an error and the peer still answers calls`() = runTest(timeout = 5.seconds) {
 		setupConnection()
 		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
@@ -283,6 +323,8 @@ class LapisBtRpcRegularTest {
 		// Obtain new client and verify
 		val client2 = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
 		assertThat(client2.noParamWithReturn()).isEqualTo("Hello")
+		val staleFailure = runCatching { client1.noParamWithReturn() }.exceptionOrNull()
+		assertThat(staleFailure).isInstanceOf(DeviceNotConnectedException::class.java)
 	}
 
 	@Test
@@ -387,6 +429,12 @@ interface RegularService {
 		count: Int,
 	): Flow<Int>
 
+	@LapisMethod("holdCall")
+	suspend fun holdCall()
+
+	@LapisMethod("holdStream")
+	fun holdStream(): Flow<Int>
+
 	@LapisMethod("checkMetadata")
 	suspend fun checkMetadata(): String?
 
@@ -402,6 +450,9 @@ interface RegularService {
 class RegularServiceImpl : RegularService {
 
 	var noParamNoReturnCalled = false
+	val holdCallStarted = CompletableDeferred<Unit>()
+	val holdCallFinished = CompletableDeferred<Unit>()
+	val holdStreamFinished = CompletableDeferred<Unit>()
 
 	override suspend fun noParamNoReturn() {
 		noParamNoReturnCalled = true
@@ -434,6 +485,26 @@ class RegularServiceImpl : RegularService {
 	}
 
 	override fun streamReturn(count: Int): Flow<Int> = (0 until count).toList().asFlow()
+
+	override suspend fun holdCall() {
+		holdCallStarted.complete(Unit)
+		try {
+			awaitCancellation()
+		}
+		finally {
+			holdCallFinished.complete(Unit)
+		}
+	}
+
+	override fun holdStream(): Flow<Int> = flow {
+		try {
+			emit(1)
+			awaitCancellation()
+		}
+		finally {
+			holdStreamFinished.complete(Unit)
+		}
+	}
 
 	override suspend fun checkMetadata(): String? {
 		val info = getLapisRequestInfo()
