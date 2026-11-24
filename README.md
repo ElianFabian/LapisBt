@@ -227,8 +227,12 @@ Run the unit suites with `./gradlew :lapisbt:testDebugUnitTest :lapisbt-rpc:test
 
 On Windows, connect two physical Android phones to ADB and set `PowerAdbPath` to your local PowerAdb module. Use test phones that can be unpaired and reconnected during the run.
 
+The harnesses run in the background and show a silent, low-priority notification with the current test and the phone's role. The notification disappears when the harness finishes. Turn on Bluetooth beforehand on phones that require a manual toggle. Discovery on Android 11 and older requires Location to be enabled. The core harness grants background location to its test app on Android 10 and 11. [Android Bluetooth permissions](https://developer.android.com/develop/connectivity/bluetooth/bt-permissions)
+
 - [Core harness](lapisbt-testing/LapisTests.tests.ps1) checks scanning, connection and byte transfer. With an Android 13 or newer client, it also turns that phone's Bluetooth off during a read, turns it back on, and verifies byte transfer after reconnecting.
 - [RPC harness](lapisbt-rpc-testing/RpcTesting.ps1) checks unary calls, flow parameters and return values, and a new call after reconnecting. Run `./lapisbt-rpc-testing/RpcTesting.ps1 -AutomaticEncryption` to verify that both phones complete a fresh handshake on reconnect without reapplying the policy.
+
+If a phone's Android build ends discovery while the test app is in the background, run the core harness with `-SkipDiscoveryOn <adb-serial>` to skip discovery on that phone and keep it in the two-phone connection and I/O tests.
 
 ## License
 

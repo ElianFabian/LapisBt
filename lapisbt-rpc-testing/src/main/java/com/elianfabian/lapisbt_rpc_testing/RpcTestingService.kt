@@ -1,12 +1,7 @@
 package com.elianfabian.lapisbt_rpc_testing
 
 import android.content.Intent
-import android.os.Bundle
 import android.util.Log
-import android.view.WindowManager
-import android.widget.Toast
-import androidx.appcompat.app.AppCompatActivity
-import androidx.lifecycle.lifecycleScope
 import com.elianfabian.lapisbt.LapisBt
 import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.lapisbt_rpc.LapisBtRpc
@@ -14,30 +9,29 @@ import com.elianfabian.lapisbt_rpc.LapisEncryption
 import com.elianfabian.lapisbt_rpc.getOrCreateBluetoothClientService
 import com.elianfabian.lapisbt_rpc.registerBluetoothServerService
 import com.elianfabian.lapisbt_rpc.unregisterBluetoothServerService
+import com.elianfabian.testing.HardwareTestService
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import java.util.UUID
-import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.seconds
 
-class MainRpcTestingActivity : AppCompatActivity(), LapisBtRpc.Registered {
+class RpcTestingService : HardwareTestService() {
 
+	override val notificationTitle = "LapisBt RPC hardware tests"
 	private val lapisBt by lazy { application.lapisBt }
 	private val lapisBtRpc by lazy { application.lapisBtRpc }
 
 	companion object {
-		const val TAG = "MainRpcTestingActivity"
+		const val TAG = "RpcTestingService"
 		val lastRpcResult = MutableStateFlow<String?>(null)
 		val lastConnectResult = MutableStateFlow<String?>(null)
 		val lastListenResult = MutableStateFlow<String?>(null)
 	}
 
-	override fun onCreate(savedInstanceState: Bundle?) {
-		super.onCreate(savedInstanceState)
-		window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-
-		lifecycleScope.launch {
+	override fun onCreate() {
+		super.onCreate()
+		testScope.launch {
 			lapisBt.events.collect { event ->
 				Log.i(TAG, "Bluetooth event: $event")
 				when (event) {
@@ -63,23 +57,12 @@ class MainRpcTestingActivity : AppCompatActivity(), LapisBtRpc.Registered {
 		}
 	}
 
-	override fun onNewIntent(intent: Intent) {
-		super.onNewIntent(intent)
-		Log.i(TAG, "onNewIntent: ${intent.action}, extras: ${intent.extras?.keySet()}")
-
-		lifecycleScope.launch {
-			try {
-				handleIntent(intent)
-			}
-			catch (e: Exception) {
-				Log.e(TAG, "Error handling intent", e)
-				lastRpcResult.value = "Error: ${e.message}"
-			}
-		}
+	override fun onCommandFailed(action: String, error: Exception) {
+		super.onCommandFailed(action, error)
+		lastRpcResult.value = "Error: ${error.message}"
 	}
 
-	private suspend fun handleIntent(intent: Intent) {
-		val action = intent.action ?: return
+	override suspend fun handleCommand(action: String, intent: Intent) {
 		val address = intent.getStringExtra("address")?.let { BluetoothDevice.Address(it) }
 		val uuid = intent.getStringExtra("uuid")?.let { UUID.fromString(it) }
 		if ((action == "start-server" || action == "connect-device") &&
@@ -129,18 +112,7 @@ class MainRpcTestingActivity : AppCompatActivity(), LapisBtRpc.Registered {
 				address?.let {
 					val service = lapisBtRpc.getOrCreateBluetoothClientService<TestService>(it)
 					val results = mutableListOf<Int>()
-					println("$$$ START CALL-COUNTER")
-					try {
-						service.counter().collect { count ->
-							results.add(count)
-							Log.i(TAG, "Counter emission: $count")
-						}
-					}
-					catch (e: CancellationException) {
-						println("$$$$ call-counter: $e")
-						throw e
-					}
-					println("$$$ END CALL-COUNTER")
+					service.counter().collect { count -> results.add(count) }
 					logResult("call-counter", results.toString())
 				}
 			}
@@ -175,16 +147,5 @@ class MainRpcTestingActivity : AppCompatActivity(), LapisBtRpc.Registered {
 	private fun logResult(action: String, result: String) {
 		Log.i(TAG, "RPC Result ($action): $result")
 		lastRpcResult.value = result
-		runOnUiThread {
-			Toast.makeText(this, "RPC $action: $result", Toast.LENGTH_SHORT).show()
-		}
-	}
-
-	override fun onLapisServiceRegistered(deviceAddress: BluetoothDevice.Address) {
-		Log.i(TAG, "onLapisServiceRegistered: $deviceAddress")
-	}
-
-	override fun onLapisServiceUnregistered(deviceAddress: BluetoothDevice.Address) {
-		Log.i(TAG, "onLapisServiceUnregistered: $deviceAddress")
 	}
 }

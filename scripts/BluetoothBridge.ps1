@@ -6,21 +6,17 @@ param (
     [string] $BroadcastReceiver,
 
     [Parameter(Mandatory)]
-    [string] $Activity
+    [string] $Service
 )
 
 # For now we'll add the checks here
 if (-not (Get-Command 'adb' -ErrorAction SilentlyContinue))
 {
-    Write-Error "Could not find adb"
-    Read-Host "Press enter to exit"
-    exit
+    throw "Could not find adb."
 }
 if (-not (Test-Path "$PSScriptRoot/../gradlew"))
 {
-    Write-Error "Could not find gradlew"
-    Read-Host "Press enter to exit"
-    exit
+    throw "Could not find gradlew."
 }
 
 
@@ -52,10 +48,79 @@ function Invoke-LapisAction
         [scriptblock] $Extras = $null
     )
 
-    $intent = New-AdbIntent -PackageName $PackageName -ComponentClassName $Activity -Action $Action -Extras $Extras
-    Start-AdbActivity -SerialNumber $SerialNumber -Intent $intent
+    $intent = New-AdbIntent -PackageName $PackageName -ComponentClassName $Service -Action $Action -Extras $Extras
+    Start-AdbForegroundService -SerialNumber $SerialNumber -Intent $intent
 }
 
+function Invoke-LapisHardwareTests
+{
+    param([object[]] $TestDevices, [string] $ApkPath, [string[]] $DiscoverySerials, [scriptblock] $RunTests)
+
+    $preparedDevices = @()
+    try
+    {
+        foreach ($device in $TestDevices)
+        {
+            Write-Host "Installing the test APK on $($device.Name)"
+            & adb -s $device.SerialNumber install -r $ApkPath | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "Could not install the test APK on $($device.Name)." }
+            $preparedDevices += $device
+            Stop-AdbPackage -SerialNumber $device.SerialNumber -PackageName $PackageName
+            $requiresDiscovery = $device.SerialNumber -in $DiscoverySerials
+            $permissions = if ($device.ApiLevel -ge 31) {
+                @('android.permission.BLUETOOTH_SCAN', 'android.permission.BLUETOOTH_CONNECT')
+            } elseif ($RequiresDiscovery) {
+                @('android.permission.ACCESS_FINE_LOCATION')
+            }
+            if ($permissions)
+            {
+                Grant-AdbPermission -SerialNumber $device.SerialNumber -PackageName $PackageName -PermissionName $permissions
+            }
+            if ($RequiresDiscovery -and $device.ApiLevel -in 29, 30)
+            {
+                Grant-AdbPermission -SerialNumber $device.SerialNumber -PackageName $PackageName `
+                    -PermissionName 'android.permission.ACCESS_BACKGROUND_LOCATION'
+            }
+            if ($device.ApiLevel -ge 33)
+            {
+                Grant-AdbPermission -SerialNumber $device.SerialNumber -PackageName $PackageName `
+                    -PermissionName 'android.permission.POST_NOTIFICATIONS'
+            }
+            Ensure-BluetoothOn $device
+        }
+        & $RunTests
+    }
+    finally
+    {
+        foreach ($device in $preparedDevices)
+        {
+            try
+            {
+                Stop-AdbPackage -SerialNumber $device.SerialNumber -PackageName $PackageName -ErrorAction Stop
+            }
+            catch
+            {
+                Write-Warning "Could not stop the test app on $($device.Name): $_"
+            }
+        }
+    }
+}
+
+function Test
+{
+    param([string] $Name, [scriptblock] $Block)
+
+    Write-Host "START TEST: $Name" -ForegroundColor Cyan
+    foreach ($device in $TestDevices)
+    {
+        $role = if ($device.SerialNumber -eq $clientDevice.SerialNumber) { 'Client' } else { 'Server' }
+        Invoke-LapisAction -SerialNumber $device.SerialNumber -Action 'test-status' -Extras {
+            New-AdbBundlePair -Key 'status' -String "$role - $Name"
+        } | Out-Null
+    }
+    & $Block
+    Write-Host "PASS: $Name" -ForegroundColor Cyan
+}
 
 function Get-LapisBluetoothState
 {
@@ -324,10 +389,21 @@ function Receive-LapisData
         [int] $BytesLength
     )
 
-    Get-LapisState -SerialNumber $SerialNumber -Name 'receive-data' -Extras {
+    $operationId = (New-Guid).Guid
+    Invoke-LapisAction -SerialNumber $SerialNumber -Action 'receive-data' -Extras {
         New-AdbBundlePair -Key 'address' -String $Address
         New-AdbBundlePair -Key 'bytesLength' -Int $BytesLength
-    } | ConvertFrom-Json
+        New-AdbBundlePair -Key 'operationId' -String $operationId
+    } | Out-Null
+    $snapshot = @{ Data = $null }
+    Wait-LapisCondition -Description "$BytesLength bytes from $Address" -Check {
+        $snapshot.Data = Get-LapisState -SerialNumber $SerialNumber -Name 'get-read-result' -Extras {
+            New-AdbBundlePair -Key 'operationId' -String $operationId
+        }
+        $snapshot.Data -ne 'pending'
+    }
+    if ($snapshot.Data -eq 'closed') { throw "The stream closed before receiving $BytesLength bytes." }
+    $snapshot.Data | ConvertFrom-Json
 }
 
 function Set-LapisBluetoothName

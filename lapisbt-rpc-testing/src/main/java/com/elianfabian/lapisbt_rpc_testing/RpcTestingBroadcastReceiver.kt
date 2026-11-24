@@ -27,11 +27,11 @@ class RpcTestingBroadcastReceiver : BroadcastReceiver() {
 				gson.toJson(lapisBt.activeBluetoothServersUuids.value)
 			}
 			"get-last-rpc-result" -> {
-				MainRpcTestingActivity.lastRpcResult.value ?: "null"
+				RpcTestingService.lastRpcResult.value ?: "null"
 			}
 			"get-handshake-count" -> rpcTestingApp.handshakeCount.get().toString()
-			"get-last-connect-result" -> MainRpcTestingActivity.lastConnectResult.value ?: "pending"
-			"get-last-listen-result" -> MainRpcTestingActivity.lastListenResult.value ?: "pending"
+			"get-last-connect-result" -> RpcTestingService.lastConnectResult.value ?: "pending"
+			"get-last-listen-result" -> RpcTestingService.lastListenResult.value ?: "pending"
 			else -> "Unsupported action: $action"
 		}
 

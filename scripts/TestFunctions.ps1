@@ -91,19 +91,6 @@ function New-DeviceObject
     }
 }
 
-function Test
-{
-    param ([string] $Name, [scriptblock] $Block)
-
-    Write-Host "START TEST: $Name" -ForegroundColor Cyan
-    & $Block
-    Write-Host "END TEST" -ForegroundColor Cyan
-
-    Write-Host
-    Write-Host
-}
-
-
 function Fail-Assertion
 {
     param([string] $Message)

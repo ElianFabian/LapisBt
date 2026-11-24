@@ -8,6 +8,9 @@ plugins {
 android {
 	namespace = "com.elianfabian.bluetooth_testing"
 	compileSdk = 36
+	sourceSets.named("main") {
+		kotlin.directories += rootProject.file("testing-support/src/main/kotlin").path
+	}
 
 	defaultConfig {
 		applicationId = "com.elianfabian.bluetooth_testing"

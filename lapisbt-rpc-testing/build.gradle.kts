@@ -7,6 +7,9 @@ plugins {
 android {
 	namespace = "com.elianfabian.lapisbt_rpc_testing"
 	compileSdk = 36
+	sourceSets.named("main") {
+		kotlin.directories += rootProject.file("testing-support/src/main/kotlin").path
+	}
 
 	defaultConfig {
 		applicationId = "com.elianfabian.lapisbt_rpc_testing"
