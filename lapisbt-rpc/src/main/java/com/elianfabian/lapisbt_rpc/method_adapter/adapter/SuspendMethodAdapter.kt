@@ -15,6 +15,7 @@ import com.elianfabian.lapisbt_rpc.model.LapisRequest
 import com.elianfabian.lapisbt_rpc.util.getSuspendReturnType
 import com.elianfabian.lapisbt_rpc.util.isSuspend
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -23,6 +24,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.Continuation
@@ -145,7 +147,7 @@ internal class SuspendMethodAdapter(
 	}
 
 	override suspend fun onReceiveRequest(request: LapisRequest, server: LapisServerService) {
-		val job = _scope.launch(LapisRequestInfoContext(getLapisRequestInfo())) {
+		val job = _scope.launch(LapisRequestInfoContext(getLapisRequestInfo()), start = CoroutineStart.LAZY) {
 			try {
 				val result = server.invokeSuspendMethod()
 
@@ -161,28 +163,27 @@ internal class SuspendMethodAdapter(
 				bluetoothDeviceRpc.sendEnd(requestId = request.requestId)
 			}
 			catch (e: Exception) {
-				logger.error(TAG, e) {
-					"Error processing request ${request.requestId}: ${e.message}"
+				val failure = if (e is InvocationTargetException) e.targetException else e
+				if (failure is CancellationException && !isActive) throw failure
+				logger.error(TAG, failure) {
+					"Error processing request ${request.requestId}: ${failure.message}"
+				}
+				try {
+					bluetoothDeviceRpc.sendErrorMessage(request.requestId, failure.message ?: "Remote handler failed")
+				}
+				catch (cancellation: CancellationException) {
+					throw cancellation
+				}
+				catch (sendFailure: Exception) {
+					logger.error(TAG, sendFailure) { "Failed to send error for request ${request.requestId}" }
 				}
 			}
 		}
 
 		_activeServerJobs[request.requestId] = job
 
-		job.invokeOnCompletion { throwable ->
-			when (throwable) {
-				is RemoteCancellationException -> {
-					// no-op
-				}
-				is CancellationException -> {
-					_scope.launch {
-
-					}
-				}
-				null -> {
-					_activeServerJobs.remove(request.requestId)
-				}
-			}
+		job.invokeOnCompletion {
+			_activeServerJobs.remove(request.requestId, job)
 		}
 
 		job.join()

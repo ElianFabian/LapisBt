@@ -145,6 +145,19 @@ class LapisBtRpcRegularTest {
 	}
 
 	@Test
+	fun `throwing suspend handler returns an error and the peer still answers calls`() = runTest(timeout = 5.seconds) {
+		setupConnection()
+		val client = phoneRpc.getOrCreateBluetoothClientService<RegularService>(peripheral.address)
+
+		for (suspendFirst in listOf(false, true)) {
+			val failure = runCatching { client.fail(suspendFirst) }.exceptionOrNull()
+			assertThat(failure).isInstanceOf(LapisRemoteException::class.java)
+			assertThat(failure?.message).isEqualTo("Test handler failed")
+			assertThat(client.noParamWithReturn()).isEqualTo("Hello")
+		}
+	}
+
+	@Test
 	fun `request metadata works`() = runTest(timeout = 10.seconds) {
 		val testMetadata = "SecretToken-123"
 		this.setupConnection(
@@ -280,6 +293,9 @@ interface RegularService {
 	@LapisMethod("noParamWithReturn")
 	suspend fun noParamWithReturn(): String
 
+	@LapisMethod("fail")
+	suspend fun fail(@LapisParam("suspendFirst") suspendFirst: Boolean)
+
 	@LapisMethod("withParams")
 	suspend fun withParams(
 		@LapisParam("a")
@@ -329,6 +345,11 @@ class RegularServiceImpl : RegularService {
 	}
 
 	override suspend fun noParamWithReturn(): String = "Hello"
+
+	override suspend fun fail(suspendFirst: Boolean) {
+		if (suspendFirst) delay(1.milliseconds)
+		error("Test handler failed")
+	}
 
 	override suspend fun withParams(a: Int, b: String): Int = a + b.length
 
