@@ -10,6 +10,7 @@ import com.elianfabian.lapisbt.logger.LapisLogger
 import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.lapisbt.simulated.SimulatedAndroidHelper
 import com.elianfabian.lapisbt.simulated.SimulatedBluetoothConfiguration
+import com.elianfabian.lapisbt.simulated.SimulatedBluetoothDevice
 import com.elianfabian.lapisbt.simulated.SimulatedBluetoothEnvironment
 import com.elianfabian.lapisbt.simulated.SimulatedLapisBluetoothAdapter
 import com.elianfabian.lapisbt.simulated.SimulatedLapisBluetoothDevice
@@ -17,7 +18,10 @@ import com.elianfabian.lapisbt.simulated.SimulatedLapisBluetoothEvents
 import com.elianfabian.lapisbt.util.AndroidBluetoothDevice
 import com.elianfabian.lapisbt.util.AndroidInternalConstants
 import com.google.common.truth.Truth.assertThat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -30,6 +34,7 @@ import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.UUID
 import kotlin.time.Duration.Companion.seconds
 
@@ -82,6 +87,67 @@ class LapisBtTest {
 		}
 	}
 
+	@Test
+	fun `an old session cannot send or disconnect after reconnecting to the same service`() = runTest {
+		val phone = environment.createDevice()
+		val peripheral = environment.createDevice()
+		val otherPeripheral = environment.createDevice()
+		val serviceUuid = UUID.randomUUID()
+
+		suspend fun connect(peer: SimulatedBluetoothDevice, uuid: UUID): Pair<LapisBtSession, LapisBtSession> = coroutineScope {
+			val accepting = async { peer.lapisBt.startBluetoothServerWithoutPairing("Session test", uuid) }
+			peer.lapisBt.activeBluetoothServersUuids.first { uuid in it }
+			val outgoing = phone.lapisBt.connectToDeviceWithoutPairing(peer.address, uuid)
+			val incoming = accepting.await()
+			requireNotNull((outgoing as LapisBt.ConnectionResult.ConnectionEstablished).session) to
+				requireNotNull((incoming as LapisBt.ConnectionResult.ConnectionEstablished).session)
+		}
+
+		assertThat(phone.lapisBt.activeSessions.value).isEmpty()
+		val (old, oldRemote) = connect(peripheral, serviceUuid)
+		val (other, otherRemote) = connect(otherPeripheral, UUID.randomUUID())
+		assertThat(phone.lapisBt.connectedDevices.value.map { it.address })
+			.containsExactly(peripheral.address, otherPeripheral.address)
+		val initialSessions = phone.lapisBt.activeSessions.value
+		assertThat(initialSessions).containsExactly(peripheral.address, old, otherPeripheral.address, other)
+		assertThat(peripheral.lapisBt.activeSessions.value[phone.address]).isSameInstanceAs(oldRemote)
+		assertThat(old.serviceUuid).isEqualTo(serviceUuid)
+		assertThat(old.remoteDevice.address).isEqualTo(peripheral.address)
+		assertThat(oldRemote.remoteDevice.address).isEqualTo(phone.address)
+		val oldReadStarted = CompletableDeferred<Unit>()
+		val failOldRead = CompletableDeferred<Unit>()
+		val oldRead = async {
+			old.receiveData {
+				oldReadStarted.complete(Unit)
+				failOldRead.await()
+				throw IOException("Delayed failure from the old connection")
+			}
+		}
+		oldReadStarted.await()
+		assertThat(old.disconnect()).isTrue()
+		assertThat(phone.lapisBt.activeSessions.value).containsExactly(otherPeripheral.address, other)
+		oldRemote.disconnect()
+
+		val (fresh, remote) = connect(peripheral, serviceUuid)
+		assertThat(fresh).isNotSameInstanceAs(old)
+		failOldRead.complete(Unit)
+		assertThat(oldRead.await()).isFalse()
+		assertThat(old.isConnected).isFalse()
+		assertThat(old.disconnect()).isFalse()
+		assertThat(old.sendData { error("Stale session used a stream") }).isFalse()
+		assertThat(fresh.isConnected).isTrue()
+		assertThat(phone.lapisBt.activeSessions.value).containsExactly(peripheral.address, fresh, otherPeripheral.address, other)
+		assertThat(initialSessions[peripheral.address]).isSameInstanceAs(old)
+		assertThat(fresh.sendData { it.write(42) }).isTrue()
+		assertThat(remote.receiveData { assertThat(it.read()).isEqualTo(42) }).isTrue()
+		assertThat(other.sendData { it.write(17) }).isTrue()
+		assertThat(otherRemote.receiveData { assertThat(it.read()).isEqualTo(17) }).isTrue()
+		phone.setBluetoothState(LapisBt.BluetoothState.Off)
+		phone.lapisBt.activeSessions.first { it.isEmpty() }
+		assertThat(fresh.isConnected).isFalse()
+		peripheral.lapisBt.dispose()
+		assertThat(peripheral.lapisBt.activeSessions.value).isEmpty()
+	}
 	@Test
 	fun `devices can discover each other`() = runTest {
 		val phone = environment.createDevice()

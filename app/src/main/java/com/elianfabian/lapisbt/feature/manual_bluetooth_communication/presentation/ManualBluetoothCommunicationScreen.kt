@@ -37,6 +37,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -139,15 +140,16 @@ fun ManualBluetoothCommunicationScreen(
 						value = state.enteredMessage,
 						onValueChange = { onAction(ManualBluetoothCommunicationAction.EnterMessage(it)) },
 						placeholder = { Text(if (state.isBluetoothOn) "Message to send" else "Bluetooth is off") },
+						singleLine = true,
 						enabled = state.isBluetoothOn,
 						modifier = Modifier.weight(1f)
 					)
 					IconButton(
 						onClick = { onAction(ManualBluetoothCommunicationAction.SendMessage) },
-						enabled = state.isBluetoothOn,
+						enabled = state.isBluetoothOn && state.deviceSelection != DeviceSelection.None && state.enteredMessage.isNotBlank(),
 						modifier = Modifier.size(56.dp)
 					) {
-						Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
+						Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send message")
 					}
 				}
 
@@ -307,30 +309,6 @@ private fun BluetoothDeviceList(
 			}
 		}
 
-		item {
-			HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-			Text(
-				text = "Messages",
-				fontWeight = FontWeight.Bold,
-				fontSize = 24.sp,
-			)
-		}
-		if (state.messages.isEmpty()) {
-			item { Text("No messages", color = Color.Gray) }
-		}
-		else {
-			items(state.messages) { message ->
-				Message(
-					senderName = message.senderName,
-					isFromLocalUser = message.senderAddress == state.currentDeviceAddress,
-					content = message.content,
-					senderAddress = message.senderAddress,
-					onClick = { onAction(ManualBluetoothCommunicationAction.ClickMessage(message)) },
-				)
-			}
-		}
-
-		item { Spacer(Modifier.height(8.dp)) }
 		item { Text("Connected Devices", fontWeight = FontWeight.SemiBold) }
 		if (state.connectedDevices.isEmpty()) {
 			item { Text("No connected devices", color = Color.Gray) }
@@ -353,6 +331,33 @@ private fun BluetoothDeviceList(
 				)
 			}
 		}
+
+		item {
+			HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+			Row(verticalAlignment = Alignment.CenterVertically) {
+				Text("Messages", fontWeight = FontWeight.Bold, fontSize = 24.sp, modifier = Modifier.weight(1f))
+				TextButton(
+					onClick = { onAction(ManualBluetoothCommunicationAction.ClearMessages) },
+					enabled = state.messages.isNotEmpty(),
+				) { Text("Clear") }
+			}
+		}
+		if (state.messages.isEmpty()) {
+			item { Text("No messages", color = Color.Gray) }
+		}
+		else {
+			items(state.messages) { message ->
+				Message(
+					senderName = message.senderName,
+					isFromLocalUser = message.isFromLocalUser,
+					content = message.content,
+					senderAddress = message.senderAddress,
+					onClick = { onAction(ManualBluetoothCommunicationAction.ClickMessage(message)) },
+				)
+			}
+		}
+
+		item { Spacer(Modifier.height(8.dp)) }
 	}
 }
 
@@ -443,7 +448,7 @@ private fun Preview() = BasePreview {
 			isBluetoothOn = true,
 			useSecureConnection = false,
 			messages = listOf(
-				BluetoothMessage(content = "Hello!", senderName = "User", senderAddress = "XX:XX", isRead = true),
+				BluetoothMessage(content = "Hello!", senderName = "User", senderAddress = "XX:XX", isRead = true, isFromLocalUser = true),
 				BluetoothMessage(content = "Hi there!", senderName = null, senderAddress = "YY:YY", isRead = true)
 			),
 			currentDeviceAddress = "XX:XX",

@@ -133,7 +133,8 @@ internal class LapisBtImpl(
 	override val activeBluetoothServersUuids = _activeBluetoothServersUuids.asStateFlow()
 
 	private val _bluetoothServerSocketByServiceUuid = ConcurrentHashMap<UUID, LapisBluetoothServerSocket>()
-	private val _clientSocketByAddress = ConcurrentHashMap<BluetoothDevice.Address, LapisBluetoothSocket>()
+	private val _activeSessions = MutableStateFlow<Map<BluetoothDevice.Address, LapisBtSession>>(emptyMap())
+	override val activeSessions = _activeSessions.asStateFlow()
 	private val _connectionAttemptByAddress = ConcurrentHashMap<BluetoothDevice.Address, Job>()
 	private val _readMutex = KeyedMutex<BluetoothDevice.Address>()
 	private val _writeMutex = KeyedMutex<BluetoothDevice.Address>()
@@ -421,6 +422,12 @@ internal class LapisBtImpl(
 
 	override suspend fun disconnectFromDevice(deviceAddress: BluetoothDevice.Address): Boolean {
 		checkIsNotDisposed()
+		val socket = _activeSessions.value[deviceAddress]?.socket ?: return false
+		return disconnectSocket(deviceAddress, socket)
+	}
+
+	private fun disconnectSocket(deviceAddress: BluetoothDevice.Address, clientSocket: LapisBluetoothSocket): Boolean {
+		if (_isDisposed) return false
 
 		if (!androidHelper.isBluetoothConnectGranted()) {
 			return false
@@ -432,9 +439,7 @@ internal class LapisBtImpl(
 			return false
 		}
 
-		// If the clientSocket is null it should mean it was already disconnected
-		val clientSocket = _clientSocketByAddress[deviceAddress] ?: return false
-		if (!clientSocket.isConnected) {
+		if (!ownsSocket(deviceAddress, clientSocket)) {
 			return false
 		}
 
@@ -475,7 +480,7 @@ internal class LapisBtImpl(
 		}
 
 		val attempt = _connectionAttemptByAddress[deviceAddress] ?: return false
-		if (attempt.isCancelled || attempt.isCompleted || _clientSocketByAddress.containsKey(deviceAddress)) {
+		if (attempt.isCancelled || attempt.isCompleted || _activeSessions.value.containsKey(deviceAddress)) {
 			return false
 		}
 		attempt.cancel()
@@ -507,7 +512,7 @@ internal class LapisBtImpl(
 		}
 
 		val androidDevice = lapisAdapter.getRemoteDevice(deviceAddress.value)
-		val isConnected = _clientSocketByAddress[deviceAddress]?.isConnected == true
+		val isConnected = _activeSessions.value[deviceAddress]?.socket?.isConnected == true
 
 		return androidDevice.toAvailableModel(
 			connectionState = if (isConnected) {
@@ -570,16 +575,21 @@ internal class LapisBtImpl(
 
 	override suspend fun sendData(deviceAddress: BluetoothDevice.Address, action: suspend (stream: OutputStream) -> Unit): Boolean {
 		checkIsNotDisposed()
+		val socket = _activeSessions.value[deviceAddress]?.socket ?: return false
+		return sendOnSocket(deviceAddress, socket, action)
+	}
 
-		val clientSocket = _clientSocketByAddress[deviceAddress]
-
-		if (clientSocket == null || !clientSocket.isConnected) {
-			return false
-		}
+	private suspend fun sendOnSocket(
+		deviceAddress: BluetoothDevice.Address,
+		clientSocket: LapisBluetoothSocket,
+		action: suspend (OutputStream) -> Unit,
+	): Boolean {
+		if (!ownsSocket(deviceAddress, clientSocket)) return false
 
 		return _writeMutex.withLock(deviceAddress) {
 			withContext(Dispatchers.IO) {
 				ensureActive()
+				if (!ownsSocket(deviceAddress, clientSocket)) return@withContext false
 
 				try {
 					action(clientSocket.outputStream)
@@ -619,20 +629,21 @@ internal class LapisBtImpl(
 
 	override suspend fun receiveData(deviceAddress: BluetoothDevice.Address, action: suspend (stream: InputStream) -> Unit): Boolean {
 		checkIsNotDisposed()
+		val socket = _activeSessions.value[deviceAddress]?.socket ?: return false
+		return receiveOnSocket(deviceAddress, socket, action)
+	}
 
-		val clientSocket = _clientSocketByAddress[deviceAddress]
-
-		logger.verbose(TAG) {
-			"receiveData($deviceAddress) = $clientSocket | isConnected = ${clientSocket?.isConnected}"
-		}
-
-		if (clientSocket == null || !clientSocket.isConnected) {
-			return false
-		}
+	private suspend fun receiveOnSocket(
+		deviceAddress: BluetoothDevice.Address,
+		clientSocket: LapisBluetoothSocket,
+		action: suspend (InputStream) -> Unit,
+	): Boolean {
+		if (!ownsSocket(deviceAddress, clientSocket)) return false
 
 		return _readMutex.withLock(deviceAddress) {
 			withContext(Dispatchers.IO) {
 				ensureActive()
+				if (!ownsSocket(deviceAddress, clientSocket)) return@withContext false
 
 				try {
 					action(clientSocket.inputStream)
@@ -726,11 +737,10 @@ internal class LapisBtImpl(
 
 	// TODO: check if everything in this class was garbage-collected
 	override fun dispose() {
-		if (_isDisposed) {
-			return
+		synchronized(this) {
+			if (_isDisposed) return
+			_isDisposed = true
 		}
-
-		_isDisposed = true
 
 		logger.info(TAG) {
 			"dispose(): Disposing LapisBt instance..."
@@ -744,10 +754,7 @@ internal class LapisBtImpl(
 		}
 		_bluetoothServerSocketByServiceUuid.clear()
 
-		_clientSocketByAddress.forEach { (_, clientSocket) ->
-			clientSocket.close()
-		}
-		_clientSocketByAddress.clear()
+		closeActiveSessions()
 
 		bluetoothEvents.dispose()
 	}
@@ -824,7 +831,7 @@ internal class LapisBtImpl(
 									BluetoothDevice.ConnectionState.Connecting
 								}
 								else {
-									if (_clientSocketByAddress[existingDevice.address]?.isConnected == true) {
+									if (_activeSessions.value[existingDevice.address]?.socket?.isConnected == true) {
 										BluetoothDevice.ConnectionState.Connected
 									}
 									else BluetoothDevice.ConnectionState.Disconnected
@@ -851,7 +858,7 @@ internal class LapisBtImpl(
 									BluetoothDevice.ConnectionState.Connecting
 								}
 								else {
-									if (_clientSocketByAddress[existingDevice.address]?.isConnected == true) {
+									if (_activeSessions.value[existingDevice.address]?.socket?.isConnected == true) {
 										BluetoothDevice.ConnectionState.Connected
 									}
 									else BluetoothDevice.ConnectionState.Disconnected
@@ -862,7 +869,7 @@ internal class LapisBtImpl(
 						}
 						else {
 							readConnectState(emptyList()) { lapisAdapter.getBondedDevices().orEmpty() }.map { lapisDevice ->
-								val connectionState = if (_clientSocketByAddress[BluetoothDevice.Address(lapisDevice.address)]?.isConnected == true) {
+								val connectionState = if (_activeSessions.value[BluetoothDevice.Address(lapisDevice.address)]?.socket?.isConnected == true) {
 									BluetoothDevice.ConnectionState.Connected
 								}
 								else BluetoothDevice.ConnectionState.Disconnected
@@ -877,7 +884,7 @@ internal class LapisBtImpl(
 									BluetoothDevice.ConnectionState.Connecting
 								}
 								else {
-									if (_clientSocketByAddress[existingDevice.address]?.isConnected == true) {
+									if (_activeSessions.value[existingDevice.address]?.socket?.isConnected == true) {
 										BluetoothDevice.ConnectionState.Connected
 									}
 									else BluetoothDevice.ConnectionState.Disconnected
@@ -971,7 +978,7 @@ internal class LapisBtImpl(
 				// even when trying to bond, and if no action is taking the dialog
 				// times out, and then this event happens.
 				// To solve it we just manually check the corresponding client socket.
-				if (!_clientSocketByAddress.containsKey(targetDeviceAddress)) {
+				if (!_activeSessions.value.containsKey(targetDeviceAddress)) {
 					return@collect
 				}
 
@@ -1070,10 +1077,7 @@ internal class LapisBtImpl(
 					}
 					_bluetoothServerSocketByServiceUuid.clear()
 
-					_clientSocketByAddress.forEach { (_, socket) ->
-						socket.close()
-					}
-					_clientSocketByAddress.clear()
+					closeActiveSessions()
 
 					_pairedDevices.update { devices ->
 						devices.map { device ->
@@ -1229,7 +1233,7 @@ internal class LapisBtImpl(
 
 				lapisDevice.toAvailableModel(
 					connectionState = when {
-						_clientSocketByAddress[targetDeviceAddress]?.isConnected == true -> {
+						_activeSessions.value[targetDeviceAddress]?.socket?.isConnected == true -> {
 							BluetoothDevice.ConnectionState.Connected
 						}
 						targetDeviceAddress in devices.map { it.address } -> {
@@ -1244,7 +1248,7 @@ internal class LapisBtImpl(
 		}
 		_scannedDevices.update { devices ->
 			devices.map { scannedDevice ->
-				if (_clientSocketByAddress[scannedDevice.device.address]?.isConnected == true) {
+				if (_activeSessions.value[scannedDevice.device.address]?.socket?.isConnected == true) {
 					scannedDevice.copy(
 						device = scannedDevice.device.copy(connectionState = BluetoothDevice.ConnectionState.Connected),
 					)
@@ -1254,7 +1258,7 @@ internal class LapisBtImpl(
 		}
 		_connectedDevices.update { devices ->
 			devices.mapNotNull { device ->
-				if (_clientSocketByAddress.containsKey(device.address)) {
+				if (_activeSessions.value.containsKey(device.address)) {
 					device
 				}
 				else {
@@ -1327,7 +1331,7 @@ internal class LapisBtImpl(
 			return connectionFailure()
 		}
 
-		return finishConnection(clientSocket, connectedLocally = false)
+		return registerConnectedSocket(clientSocket, serviceUuid, connectedLocally = false)
 	}
 
 	private suspend fun connectToDeviceInternal(
@@ -1364,7 +1368,7 @@ internal class LapisBtImpl(
 					connectionFailure()
 				}
 			}
-			if (_clientSocketByAddress.containsKey(deviceAddress) ||
+			if (_activeSessions.value.containsKey(deviceAddress) ||
 				_connectionAttemptByAddress.putIfAbsent(deviceAddress, attempt) != null
 			) {
 				attempt.cancel()
@@ -1380,7 +1384,7 @@ internal class LapisBtImpl(
 				LapisBt.ConnectionResult.CouldNotConnect
 			}
 			finally {
-				if (!_clientSocketByAddress.containsKey(deviceAddress)) {
+				if (!_activeSessions.value.containsKey(deviceAddress)) {
 					updateDeviceInAllLists(deviceAddress) { device ->
 						device.copy(connectionState = BluetoothDevice.ConnectionState.Disconnected)
 					}
@@ -1411,9 +1415,9 @@ internal class LapisBtImpl(
 				awaitSocketOperation(close = { socket.close() }, operation = { socket.connect() })
 				currentCoroutineContext().ensureActive()
 
-				// finishConnection owns the socket from this point and closes it if registration fails.
+				// registerConnectedSocket owns the socket from this point and closes it if registration fails.
 				handedOff = true
-				return finishConnection(socket, connectedLocally = true)
+				return registerConnectedSocket(socket, serviceUuid, connectedLocally = true)
 			}
 			catch (e: IOException) {
 				logger.error(TAG, e) { "RFCOMM connection attempt ${attempt + 1} failed for $deviceAddress" }
@@ -1428,20 +1432,32 @@ internal class LapisBtImpl(
 		return connectionFailure()
 	}
 
-	private fun finishConnection(socket: LapisBluetoothSocket, connectedLocally: Boolean): LapisBt.ConnectionResult {
+	@Synchronized
+	private fun registerConnectedSocket(socket: LapisBluetoothSocket, serviceUuid: UUID, connectedLocally: Boolean): LapisBt.ConnectionResult {
 		var registered = false
 		try {
 			if (!androidHelper.isBluetoothConnectGranted()) return LapisBt.ConnectionResult.MissingPermission
 			val device = socket.remoteDevice.toModel(connectionState = BluetoothDevice.ConnectionState.Connected)
-			if (_clientSocketByAddress.putIfAbsent(device.address, socket) != null) {
+			if (_isDisposed || _activeSessions.value.containsKey(device.address)) {
 				return LapisBt.ConnectionResult.CouldNotConnect
 			}
+			if (!lapisAdapter.isEnabled) return LapisBt.ConnectionResult.BluetoothDisabled
+			val session = LapisBtSession(
+				remoteDevice = device,
+				serviceUuid = serviceUuid,
+				socket = socket,
+				connected = { ownsSocket(device.address, socket) },
+				send = { sendOnSocket(device.address, socket, it) },
+				receive = { receiveOnSocket(device.address, socket, it) },
+				closeConnection = { disconnectSocket(device.address, socket) },
+			)
 			registered = true
+			_activeSessions.value = Collections.unmodifiableMap(_activeSessions.value + (device.address to session))
 			updateDevices()
 			_connectedDevices.update { devices -> devices.filterNot { it.address == device.address } + device }
 			updateDeviceInAllLists(device.address) { device }
 			_events.tryEmit(LapisBt.Event.OnDeviceConnected(device = device, connectedLocally = connectedLocally))
-			return LapisBt.ConnectionResult.ConnectionEstablished(device)
+			return LapisBt.ConnectionResult.ConnectionEstablished(device, session)
 		}
 		catch (e: SecurityException) {
 			logger.error(TAG, e) { "Permission denied while reading connected device information" }
@@ -1502,18 +1518,27 @@ internal class LapisBtImpl(
 		}
 	}
 
+	private fun closeActiveSessions() {
+		val sessions = synchronized(this) {
+			val current = _activeSessions.value
+			_activeSessions.value = emptyMap()
+			current
+		}
+		sessions.values.forEach { session -> closeSocket { session.socket.close() } }
+	}
+
 	@Synchronized
 	private fun handleDisconnectedDevice(
 		deviceAddress: BluetoothDevice.Address,
 		socket: LapisBluetoothSocket? = null,
 	): Boolean {
 		if (socket != null) {
-			val currentSocket = _clientSocketByAddress[deviceAddress]
+			val currentSocket = _activeSessions.value[deviceAddress]?.socket
 			// We check if the socket that triggered the disconnection is the same one currently stored in the map.
 			// This prevents a race condition where a reconnection established a NEW socket, but the cleanup
 			// loop of the PREVIOUS connection finally catches an exception and tries to clear the map,
 			// which would accidentally remove and close the new, healthy socket.
-			if (currentSocket != null && currentSocket !== socket) {
+			if (currentSocket !== socket) {
 				logger.debug(TAG) {
 					"handleDisconnectedDevice($deviceAddress): Ignoring disconnection cleanup for mismatched socket (current: ${currentSocket.hashCode()}, provided: ${socket.hashCode()})"
 				}
@@ -1521,7 +1546,10 @@ internal class LapisBtImpl(
 			}
 		}
 
-		val clientSocket = _clientSocketByAddress.remove(deviceAddress)
+		val clientSocket = _activeSessions.value[deviceAddress]?.socket
+		if (clientSocket != null) {
+			_activeSessions.value = Collections.unmodifiableMap(_activeSessions.value - deviceAddress)
+		}
 		try {
 			logger.debug(TAG) {
 				"handleDisconnectedDevice($deviceAddress): closing socket and cleaning up resources..."
@@ -1555,6 +1583,9 @@ internal class LapisBtImpl(
 
 		return true
 	}
+
+	private fun ownsSocket(address: BluetoothDevice.Address, socket: LapisBluetoothSocket): Boolean =
+		!_isDisposed && _activeSessions.value[address]?.socket === socket && socket.isConnected
 
 	private fun checkIsNotDisposed() {
 		check(!_isDisposed) {

@@ -2,6 +2,7 @@ package com.elianfabian.lapisbt.feature.manual_bluetooth_communication.presentat
 
 import android.os.Build
 import com.elianfabian.lapisbt.LapisBt
+import com.elianfabian.lapisbt.LapisBtSession
 import com.elianfabian.lapisbt.app.common.domain.AndroidHelper
 import com.elianfabian.lapisbt.app.common.domain.MultiplePermissionController
 import com.elianfabian.lapisbt.app.common.domain.NotificationController
@@ -17,19 +18,21 @@ import com.zhuinden.flowcombinetuplekt.combineTuple
 import com.zhuinden.simplestack.ScopedServices
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
-import java.io.BufferedReader
-import java.io.DataInputStream
-import java.io.InputStreamReader
+import kotlinx.coroutines.sync.Mutex
 import java.util.UUID
 
-// TODO: finish the chat logic, I don't remember how this end up being incomplete
 class ManualBluetoothCommunicationViewModel(
 	private val lapisBt: LapisBt,
 	private val bluetoothPermissionController: MultiplePermissionController,
@@ -41,6 +44,8 @@ class ManualBluetoothCommunicationViewModel(
 ) : ScopedServices.Registered {
 
 	private val _scope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
+	private val sendMutex = Mutex()
+	private var serverJob: Job? = null
 
 	override fun onServiceRegistered() {
 		println("$$$ ManualBluetoothCommunicationViewModel created")
@@ -65,6 +70,18 @@ class ManualBluetoothCommunicationViewModel(
 		}
 
 		_scope.launch {
+			val readers = mutableMapOf<LapisBtSession, Job>()
+			lapisBt.activeSessions.collect { sessions ->
+				val incoming = sessions.values.filter { it.serviceUuid == ConnectionUuid }.toSet()
+				val ended = readers.keys - incoming
+				ended.forEach { readers.remove(it)?.cancel() }
+				incoming.forEach { session ->
+					readers.getOrPut(session) { launch { receiveMessages(session) } }
+				}
+			}
+		}
+
+		_scope.launch {
 			lapisBt.events.collect { event ->
 				println("$$$ Received Bluetooth event: $event")
 				when (event) {
@@ -78,22 +95,11 @@ class ManualBluetoothCommunicationViewModel(
 						androidHelper.showToast("Device disconnected: '${event.device.name}'")
 
 						_selectedDevice.update { selection ->
+							val connected = lapisBt.connectedDevices.value
 							when (selection) {
-								is DeviceSelection.AllDevices -> {
-									val connectedDevices = lapisBt.pairedDevices.value.filter {
-										it.connectionState == BluetoothDevice.ConnectionState.Connected
-									}
-									if (connectedDevices.isNotEmpty()) {
-										DeviceSelection.AllDevices
-									}
-									else DeviceSelection.None
-								}
-								is DeviceSelection.Device -> {
-									DeviceSelection.None
-								}
-								is DeviceSelection.None -> {
-									DeviceSelection.None
-								}
+								DeviceSelection.AllDevices -> if (connected.isEmpty()) DeviceSelection.None else selection
+								is DeviceSelection.Device -> if (connected.any { it.address == selection.device.address }) selection else DeviceSelection.None
+								DeviceSelection.None -> selection
 							}
 						}
 					}
@@ -219,7 +225,8 @@ class ManualBluetoothCommunicationViewModel(
 				lapisBt.stopScan()
 			}
 			is ManualBluetoothCommunicationAction.StartServer -> {
-				_scope.launch {
+				if (serverJob?.isActive == true) return
+				serverJob = _scope.launch {
 					requestPermissionsBeforeExecuting {
 						val result = if (_useSecureConnection.value) {
 							lapisBt.startBluetoothServer(
@@ -233,15 +240,12 @@ class ManualBluetoothCommunicationViewModel(
 								serviceUuid = ConnectionUuid,
 							)
 						}
-						when (result) {
-							is LapisBt.ConnectionResult.ConnectionEstablished -> {
-							}
-							else -> Unit
-						}
+						handleConnectionResult(result)
 					}
 				}
 			}
 			is ManualBluetoothCommunicationAction.StopServer -> {
+				serverJob?.cancel()
 				lapisBt.stopBluetoothServer(ConnectionUuid)
 			}
 			is ManualBluetoothCommunicationAction.OpenBluetoothSettings -> {
@@ -265,148 +269,17 @@ class ManualBluetoothCommunicationViewModel(
 			is ManualBluetoothCommunicationAction.EnterMessage -> {
 				_enteredMessage.value = action.message
 			}
-			is ManualBluetoothCommunicationAction.ClickPairedDevice -> {
-				if (action.device.connectionState == BluetoothDevice.ConnectionState.Connected) {
-					_selectedDevice.value = DeviceSelection.Device(action.device)
-					return
-				}
-				_scope.launch {
-					if (action.device.connectionState == BluetoothDevice.ConnectionState.Connecting) {
-						lapisBt.cancelConnectionAttempt(action.device.address)
-						return@launch
-					}
-					val result = if (_useSecureConnection.value) {
-						lapisBt.connectToDevice(
-							deviceAddress = action.device.address,
-							serviceUuid = ConnectionUuid,
-						)
-					}
-					else {
-						lapisBt.connectToDeviceWithoutPairing(
-							deviceAddress = action.device.address,
-							serviceUuid = ConnectionUuid,
-						)
-					}
-					when (result) {
-						is LapisBt.ConnectionResult.ConnectionEstablished -> {
-						}
-						else -> Unit
-					}
-				}
-			}
-			is ManualBluetoothCommunicationAction.ClickScannedDevice -> {
-				val device = action.scannedDevice.device
-				if (device.connectionState == BluetoothDevice.ConnectionState.Connected) {
-					_selectedDevice.value = DeviceSelection.Device(device)
-					return
-				}
-				_scope.launch {
-					if (device.connectionState == BluetoothDevice.ConnectionState.Connecting) {
-						lapisBt.cancelConnectionAttempt(device.address)
-						return@launch
-					}
-					val result = if (_useSecureConnection.value) {
-						lapisBt.connectToDevice(
-							deviceAddress = device.address,
-							serviceUuid = ConnectionUuid,
-						)
-					}
-					else {
-						lapisBt.connectToDeviceWithoutPairing(
-							deviceAddress = device.address,
-							serviceUuid = ConnectionUuid,
-						)
-					}
-
-					when (result) {
-						is LapisBt.ConnectionResult.ConnectionEstablished -> {
-							lapisBt.receiveData(device.address) { stream ->
-								//val dataStream = DataInputStream(stream)
-
-								val reader = BufferedReader(InputStreamReader(stream, Charsets.UTF_8))
-
-								// readLine() reads plain text until it finds \n or \r\n
-
-								while (true) {
-									val message: String? = reader.readLine()
-
-									println("$$$ Received message: $message")
-								}
-							}
-						}
-						else -> Unit
-					}
-				}
-			}
-			is ManualBluetoothCommunicationAction.ClickConnectedDevice -> {
-				val device = action.device
-				if (device.connectionState == BluetoothDevice.ConnectionState.Connected) {
-					_selectedDevice.value = DeviceSelection.Device(device)
-					return
-				}
-				_scope.launch {
-					if (device.connectionState == BluetoothDevice.ConnectionState.Connecting) {
-						lapisBt.cancelConnectionAttempt(device.address)
-						return@launch
-					}
-					val result = if (_useSecureConnection.value) {
-						lapisBt.connectToDevice(
-							deviceAddress = device.address,
-							serviceUuid = ConnectionUuid,
-						)
-					}
-					else {
-						lapisBt.connectToDeviceWithoutPairing(
-							deviceAddress = device.address,
-							serviceUuid = ConnectionUuid,
-						)
-					}
-
-					when (result) {
-						is LapisBt.ConnectionResult.ConnectionEstablished -> {
-						}
-						else -> Unit
-					}
-				}
-			}
-			is ManualBluetoothCommunicationAction.LongClickPairedDevice -> {
-				if (action.device.connectionState == BluetoothDevice.ConnectionState.Connected) {
-					_scope.launch {
-						if (!lapisBt.disconnectFromDevice(action.device.address)) {
-							androidHelper.showToast("Could not disconnect from: ${action.device.name}")
-						}
-					}
-				}
-			}
-			is ManualBluetoothCommunicationAction.LongClickScannedDevice -> {
-				val device = action.scannedDevice.device
-				if (device.connectionState == BluetoothDevice.ConnectionState.Connected) {
-					_scope.launch {
-						if (!lapisBt.disconnectFromDevice(device.address)) {
-							androidHelper.showToast("Could not disconnect from: ${device.name}")
-						}
-					}
-				}
-			}
-			is ManualBluetoothCommunicationAction.LongClickConnectedDevice -> {
-				val device = action.device
-				if (device.connectionState == BluetoothDevice.ConnectionState.Connected) {
-					_scope.launch {
-						if (!lapisBt.disconnectFromDevice(device.address)) {
-							androidHelper.showToast("Could not disconnect from: ${device.name}")
-						}
-					}
-				}
-			}
+			is ManualBluetoothCommunicationAction.ClickPairedDevice -> connectOrSelect(action.device)
+			is ManualBluetoothCommunicationAction.ClickScannedDevice -> connectOrSelect(action.scannedDevice.device)
+			is ManualBluetoothCommunicationAction.ClickConnectedDevice -> connectOrSelect(action.device)
+			is ManualBluetoothCommunicationAction.LongClickPairedDevice -> disconnect(action.device)
+			is ManualBluetoothCommunicationAction.LongClickScannedDevice -> disconnect(action.scannedDevice.device)
+			is ManualBluetoothCommunicationAction.LongClickConnectedDevice -> disconnect(action.device)
+			ManualBluetoothCommunicationAction.ClearMessages -> _messages.value = emptyList()
 			is ManualBluetoothCommunicationAction.ClickMessage -> {
-				_scope.launch {
-					val currentDeviceAddress = storageController.getBluetoothAddress() ?: return@launch
-					if (action.message.senderAddress != currentDeviceAddress) {
-						val targetDevice = lapisBt.pairedDevices.value.find { device ->
-							device.address.value == action.message.senderAddress
-						} ?: return@launch
-
-						_selectedDevice.value = DeviceSelection.Device(targetDevice)
+				if (!action.message.isFromLocalUser) {
+					lapisBt.connectedDevices.value.find { it.address.value == action.message.senderAddress }?.let {
+						_selectedDevice.value = DeviceSelection.Device(it)
 					}
 				}
 			}
@@ -454,60 +327,102 @@ class ManualBluetoothCommunicationViewModel(
 		}
 	}
 
-	private suspend fun sendMessage(message: String): Boolean {
-		if (message.isBlank()) {
-			return false
+	private fun connectOrSelect(device: BluetoothDevice) {
+		if (device.connectionState == BluetoothDevice.ConnectionState.Connected) {
+			_selectedDevice.value = DeviceSelection.Device(device)
+			return
 		}
 
-		_enteredMessage.value = ""
-
-		val currentDeviceAddress = storageController.getBluetoothAddress() ?: "unknown"
-		_messages.update { current ->
-			current + BluetoothMessage(
-				content = message,
-				senderName = null,
-				senderAddress = currentDeviceAddress,
-				isRead = true,
-			)
-		}
-
-		val selectedDevice = _selectedDevice.value
-		if (selectedDevice == DeviceSelection.None) {
-			androidHelper.showToast("Please, select a connected device to mark it as target.")
-			return false
-		}
-
-		val success = when (selectedDevice) {
-			is DeviceSelection.AllDevices -> {
-				val connectedDevices = lapisBt.pairedDevices.value.filter {
-					it.connectionState == BluetoothDevice.ConnectionState.Connected
+		_scope.launch {
+			if (device.connectionState == BluetoothDevice.ConnectionState.Connecting) {
+				lapisBt.cancelConnectionAttempt(device.address)
+			}
+			else {
+				requestPermissionsBeforeExecuting {
+					lapisBt.stopScan()
+					val result = if (_useSecureConnection.value) {
+						lapisBt.connectToDevice(device.address, ConnectionUuid)
+					}
+					else {
+						lapisBt.connectToDeviceWithoutPairing(device.address, ConnectionUuid)
+					}
+					handleConnectionResult(result)
 				}
-				if (connectedDevices.isEmpty()) {
-					androidHelper.showToast("No devices currently connected")
-					false
+			}
+		}
+	}
+
+	private fun handleConnectionResult(result: LapisBt.ConnectionResult) {
+		when (result) {
+			is LapisBt.ConnectionResult.ConnectionEstablished -> Unit
+			LapisBt.ConnectionResult.BluetoothDisabled -> androidHelper.showToast("Bluetooth is off")
+			LapisBt.ConnectionResult.BluetoothNotSupported -> androidHelper.showToast("Bluetooth Classic is unavailable")
+			LapisBt.ConnectionResult.MissingPermission -> androidHelper.showToast("Bluetooth connection permission is required")
+			LapisBt.ConnectionResult.CouldNotConnect -> androidHelper.showToast("Could not open a Bluetooth connection")
+		}
+	}
+
+	private suspend fun receiveMessages(session: LapisBtSession) {
+		val device = session.remoteDevice
+		try {
+			session.receiveData { stream ->
+				val reader = stream.bufferedReader(Charsets.UTF_8)
+				while (true) {
+					val message = reader.readLine() ?: break
+					if (message.isNotEmpty()) {
+						_messages.update { it + BluetoothMessage(device.name, device.address.value, message, isRead = false) }
+					}
 				}
-				else {
-					connectedDevices.forEach { device ->
-						lapisBt.sendData(device.address) { stream ->
-							stream.write(message.encodeToByteArray())
+			}
+		}
+		finally {
+			if (session.isConnected) session.disconnect()
+		}
+	}
+
+	private fun disconnect(device: BluetoothDevice) {
+		val session = lapisBt.activeSessions.value[device.address]?.takeIf { it.serviceUuid == ConnectionUuid } ?: return
+		_scope.launch {
+			if (!session.disconnect()) androidHelper.showToast("Could not disconnect from ${device.name ?: device.address}")
+		}
+	}
+
+	private suspend fun sendMessage(message: String) {
+		if (message.isBlank() || !sendMutex.tryLock()) return
+		try {
+			val sessions = lapisBt.activeSessions.value
+			val targets = when (val selected = _selectedDevice.value) {
+				DeviceSelection.None -> emptyList()
+				DeviceSelection.AllDevices -> sessions.values.toList()
+				is DeviceSelection.Device -> listOfNotNull(sessions[selected.device.address])
+			}.filter { it.serviceUuid == ConnectionUuid && it.isConnected }
+			if (targets.isEmpty()) {
+				androidHelper.showToast("Select a connected device")
+				return
+			}
+
+			val bytes = (message.trimEnd('\r', '\n') + "\n").encodeToByteArray()
+			val sentCount = coroutineScope {
+				targets.map { session ->
+					async {
+						session.sendData {
+							it.write(bytes)
+							it.flush()
 						}
 					}
-					true
-				}
+				}.awaitAll().count { it }
 			}
-			is DeviceSelection.Device -> {
-				lapisBt.sendData(selectedDevice.device.address) { stream ->
-					stream.write(message.encodeToByteArray())
+			if (sentCount > 0) {
+				_messages.update {
+					it + BluetoothMessage(null, _currentDeviceAddress.value.orEmpty(), message, isRead = true, isFromLocalUser = true)
 				}
+				_enteredMessage.update { if (it == message) "" else it }
 			}
-			else -> false
+			if (sentCount < targets.size) androidHelper.showToast("Message sent to $sentCount of ${targets.size} devices")
 		}
-
-		if (!success) {
-			androidHelper.showToast("Message could not be sent")
+		finally {
+			sendMutex.unlock()
 		}
-
-		return success
 	}
 
 	private suspend fun requestPermissionsBeforeExecuting(
@@ -553,6 +468,7 @@ class ManualBluetoothCommunicationViewModel(
 
 	override fun onServiceUnregistered() {
 		lapisBt.dispose()
+		_scope.cancel()
 	}
 
 

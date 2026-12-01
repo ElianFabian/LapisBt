@@ -13,7 +13,9 @@ import com.elianfabian.lapisbt.model.ScannedBluetoothDevice
 import com.elianfabian.lapisbt.simulated.SimulatedBluetoothConfiguration
 import com.elianfabian.lapisbt.simulated.SimulatedBluetoothEnvironment
 import com.elianfabian.lapisbt.util.checkBluetoothAddressInternal
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import java.io.InputStream
 import java.io.OutputStream
@@ -21,6 +23,8 @@ import java.util.UUID
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+
+private val emptyActiveSessions = MutableStateFlow<Map<BluetoothDevice.Address, LapisBtSession>>(emptyMap()).asStateFlow()
 
 /**
  * A high-level, "sanitized" abstraction for Bluetooth Classic on Android.
@@ -70,6 +74,14 @@ public interface LapisBt {
 	 * connection failures.
 	 */
 	public val connectedDevices: StateFlow<List<BluetoothDevice>>
+
+	/**
+	 * The live RFCOMM session for each connected address on this instance.
+	 * Connect and accept publish the same handle they return. A reconnect replaces the handle.
+	 * Accessing a session here does not give the caller exclusive access to its byte stream.
+	 */
+	public val activeSessions: StateFlow<Map<BluetoothDevice.Address, LapisBtSession>>
+		get() = emptyActiveSessions
 
 	/**
 	 * Emits the friendly, user-visible Bluetooth name of the local adapter, or null if the adapter
@@ -381,7 +393,18 @@ public interface LapisBt {
 
 	public sealed interface ConnectionResult {
 
-		public data class ConnectionEstablished(val device: BluetoothDevice) : ConnectionResult
+		public data class ConnectionEstablished(val device: BluetoothDevice) : ConnectionResult {
+			/**
+			 * The connection opened by LapisBt. A manually constructed result or a data-class
+			 * copy has no live connection. Retain the original result's session to use it.
+			 */
+			public var session: LapisBtSession? = null
+				private set
+
+			internal constructor(device: BluetoothDevice, session: LapisBtSession) : this(device) {
+				this.session = session
+			}
+		}
 		public data object BluetoothDisabled : ConnectionResult
 		public data object BluetoothNotSupported : ConnectionResult
 		public data object MissingPermission : ConnectionResult

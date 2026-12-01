@@ -12,6 +12,7 @@ sealed interface ManualBluetoothCommunicationAction {
 	data object OpenBluetoothSettings : ManualBluetoothCommunicationAction
 	data object OpenDeviceInfoSettings : ManualBluetoothCommunicationAction
 	data object MakeDeviceDiscoverable : ManualBluetoothCommunicationAction
+	data object ClearMessages : ManualBluetoothCommunicationAction
 	data object SendMessage : ManualBluetoothCommunicationAction
 	data class EnterMessage(val message: String) : ManualBluetoothCommunicationAction
 	data class ClickScannedDevice(val scannedDevice: ScannedBluetoothDevice) : ManualBluetoothCommunicationAction
