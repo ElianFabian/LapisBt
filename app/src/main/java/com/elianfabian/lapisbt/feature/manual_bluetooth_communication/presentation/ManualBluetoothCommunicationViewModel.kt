@@ -1,6 +1,9 @@
 package com.elianfabian.lapisbt.feature.manual_bluetooth_communication.presentation
 
 import android.os.Build
+import com.elianfabian.lapisbt.extensions.openBluetoothSettings
+import com.elianfabian.lapisbt.extensions.requestDiscoverable
+import com.elianfabian.lapisbt.extensions.requestEnableBluetooth
 import com.elianfabian.lapisbt.LapisBt
 import com.elianfabian.lapisbt.LapisBtSession
 import com.elianfabian.lapisbt.app.common.domain.AndroidHelper
@@ -32,6 +35,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import java.util.UUID
+import kotlin.time.Duration.Companion.seconds
 
 class ManualBluetoothCommunicationViewModel(
 	private val lapisBt: LapisBt,
@@ -249,7 +253,7 @@ class ManualBluetoothCommunicationViewModel(
 				lapisBt.stopBluetoothServer(ConnectionUuid)
 			}
 			is ManualBluetoothCommunicationAction.OpenBluetoothSettings -> {
-				androidHelper.openBluetoothSettings()
+				_scope.launch { lapisBt.openBluetoothSettings() }
 			}
 			is ManualBluetoothCommunicationAction.OpenDeviceInfoSettings -> {
 				androidHelper.openDeviceInfoSettings()
@@ -257,7 +261,7 @@ class ManualBluetoothCommunicationViewModel(
 			is ManualBluetoothCommunicationAction.MakeDeviceDiscoverable -> {
 				_scope.launch {
 					requestPermissionsBeforeExecuting(enableBluetooth = false) {
-						androidHelper.showMakeDeviceDiscoverableDialog(seconds = 300)
+						lapisBt.requestDiscoverable(300.seconds)
 					}
 				}
 			}
@@ -454,7 +458,7 @@ class ManualBluetoothCommunicationViewModel(
 			&& !lapisBt.state.value.isOn
 			&& result.values.all { it == PermissionState.Granted }
 		if (shouldShowEnableBluetoothDialog) {
-			if (androidHelper.showEnableBluetoothDialog()) {
+			if (lapisBt.requestEnableBluetooth()) {
 				action()
 			}
 			else {

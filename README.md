@@ -40,6 +40,9 @@ dependencies {
     
     // Type-safe RPC layer (includes lapisbt)
     implementation("com.github.elianfabian.LapisBt:lapisbt-rpc:$version")
+
+    // Optional Android Bluetooth prompts and settings
+    implementation("com.github.elianfabian.LapisBt:lapisbt-extensions:$version")
 }
 ```
 
@@ -209,6 +212,27 @@ scope.launch {
     }
 }
 ```
+
+### Android Bluetooth actions
+
+Add the optional `lapisbt-extensions` artifact for system Bluetooth screens. Call these
+extensions from a coroutine while the app has a foreground activity.
+
+```kotlin
+import com.elianfabian.lapisbt.extensions.openBluetoothSettings
+import com.elianfabian.lapisbt.extensions.requestDiscoverable
+import com.elianfabian.lapisbt.extensions.requestEnableBluetooth
+import kotlin.time.Duration.Companion.seconds
+
+val enabled = lapisBt.requestEnableBluetooth()
+val grantedDuration = lapisBt.requestDiscoverable(120.seconds)
+val openedSettings = lapisBt.openBluetoothSettings()
+```
+
+On Android 12 and later when targeting API 31 or later, grant `BLUETOOTH_CONNECT` before
+requesting activation and `BLUETOOTH_ADVERTISE` before requesting discoverability.
+Observe `lapisBt.state` and `lapisBt.scanMode` for ongoing changes. Android reports the
+granted discoverability duration, which may differ from the requested value.
 
 ## Advanced Features
 

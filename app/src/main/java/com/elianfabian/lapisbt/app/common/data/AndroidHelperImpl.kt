@@ -1,7 +1,5 @@
 package com.elianfabian.lapisbt.app.common.data
 
-import android.app.Activity
-import android.bluetooth.BluetoothAdapter
 import android.content.Context
 import android.content.Intent
 import android.database.ContentObserver
@@ -116,16 +114,6 @@ class AndroidHelperImpl(
 		}
 	}
 
-	override fun openBluetoothSettings() {
-		val intent = Intent(Settings.ACTION_BLUETOOTH_SETTINGS)
-		try {
-			activity.startActivity(intent)
-		}
-		catch (e: Exception) {
-			e.printStackTrace()
-		}
-	}
-
 	override fun openDeviceInfoSettings() {
 		val intent = Intent(Settings.ACTION_DEVICE_INFO_SETTINGS)
 		try {
@@ -134,37 +122,6 @@ class AndroidHelperImpl(
 		catch (e: Exception) {
 			e.printStackTrace()
 		}
-	}
-
-	override suspend fun showMakeDeviceDiscoverableDialog(seconds: Int): Boolean = suspendCancellableCoroutine { continuation ->
-		val launcher = createLauncher(
-			contract = ActivityResultContracts.StartActivityForResult(),
-			callback = { result ->
-				continuation.resume(result.resultCode != Activity.RESULT_CANCELED)
-			},
-		)
-
-		val intent = Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
-			putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, seconds)
-		}
-
-		try {
-			launcher.launch(intent)
-		}
-		catch (e: Exception) {
-			e.printStackTrace()
-			continuation.resume(false)
-		}
-	}
-
-	override suspend fun showEnableBluetoothDialog(): Boolean = suspendCancellableCoroutine { continuation ->
-		val launcher = createLauncher(
-			contract = ActivityResultContracts.StartActivityForResult(),
-			callback = { result ->
-				continuation.resume(result.resultCode == Activity.RESULT_OK)
-			},
-		)
-		launcher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
 	}
 
 	override suspend fun openLocationSettings(): Boolean = suspendCancellableCoroutine { continuation ->

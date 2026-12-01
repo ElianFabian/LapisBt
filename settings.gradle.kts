@@ -23,6 +23,7 @@ dependencyResolutionManagement {
 rootProject.name = "LapisBt"
 include(":app")
 include(":lapisbt")
+include(":lapisbt-extensions")
 include(":lapisbt-logger")
 include(":lapisbt-testing")
 include(":lapisbt-rpc")

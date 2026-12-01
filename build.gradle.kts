@@ -18,7 +18,7 @@ plugins {
 }
 
 subprojects {
-	val libraryModules = listOf("lapisbt", "lapisbt-rpc", "lapisbt-logger")
+	val libraryModules = listOf("lapisbt", "lapisbt-rpc", "lapisbt-logger", "lapisbt-extensions")
 	if (name in libraryModules) {
 		val libs = rootProject.extensions.getByType<VersionCatalogsExtension>().named("libs")
 		group = libs.findVersion("lapisbtGroup").get().requiredVersion
