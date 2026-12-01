@@ -21,7 +21,7 @@ public class LapisBtSession internal constructor(
 	/** Writes to this session. Returns false if it has already ended. */
 	public suspend fun sendData(action: suspend (OutputStream) -> Unit): Boolean = send(action)
 
-	/** Reads from this session. Returns false if it has already ended. */
+	/** Reads from this session. Returns false if the session has ended or the reader reaches EOF. */
 	public suspend fun receiveData(action: suspend (InputStream) -> Unit): Boolean = receive(action)
 
 	/** Disconnects this session. Calling it again returns false. */

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 pluginManagement {
 	repositories {
 		google {
@@ -28,3 +30,18 @@ include(":lapisbt-testing")
 include(":lapisbt-rpc")
 include(":lapisbt-rpc-testing")
 include(":lapisbt-rpc-benchmarks")
+
+val adbPeerLinkCheckout = providers.gradleProperty("adbPeerLinkCheckout").orElse(
+	providers.fileContents(layout.settingsDirectory.file("local.properties")).asText.map { contents ->
+		Properties().apply { load(contents.reader()) }.getProperty("adbPeerLinkCheckout", "")
+	},
+)
+
+adbPeerLinkCheckout.orNull?.takeIf { it.isNotBlank() }?.let { checkout ->
+	includeBuild(checkout) {
+		dependencySubstitution {
+			substitute(module("dev.adbpeerlink:adbpeerlink")).using(project(":adbpeerlink"))
+		}
+	}
+	include(":lapisbt-adb-testing")
+}

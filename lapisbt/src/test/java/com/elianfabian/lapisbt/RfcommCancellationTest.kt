@@ -162,6 +162,26 @@ class RfcommCancellationTest {
 		}
 	}
 
+	@Test
+	fun `end of stream removes the session without a Bluetooth broadcast`() = runTest {
+		val fixture = Fixture(socketFactory = { RetrySocket(it, fail = false) })
+		try {
+			val established = fixture.lapisBt.connectToDevice(fixture.peer.address, fixture.uuid)
+			val session = requireNotNull((established as LapisBt.ConnectionResult.ConnectionEstablished).session)
+			assertThat(session.receiveData { stream ->
+				assertThat(stream.read(ByteArray(1))).isEqualTo(-1)
+			}).isFalse()
+			assertThat(session.isConnected).isFalse()
+			assertThat(fixture.lapisBt.activeSessions.value).isEmpty()
+			assertThat(fixture.lapisBt.connectedDevices.value).isEmpty()
+			assertThat(fixture.lapisBt.connectToDevice(fixture.peer.address, fixture.uuid))
+				.isInstanceOf(LapisBt.ConnectionResult.ConnectionEstablished::class.java)
+		}
+		finally {
+			fixture.close()
+		}
+	}
+
 	private class BlockedOperation {
 		val entered = CompletableDeferred<Unit>()
 		private val closed = CountDownLatch(1)

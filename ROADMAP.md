@@ -33,6 +33,17 @@ The two-phone runs used a Pixel 8 Pro on API 37 and a Realme RMX2001 on API 30. 
 
 The [core harness](lapisbt-testing/LapisTests.tests.ps1) and the [RPC harness](lapisbt-rpc-testing/RpcTesting.ps1) build their own APKs. The hardware checks complement the core and RPC unit suites.
 
+## Simulated connections between Android devices
+
+Offer an optional debug implementation of `LapisBt` over AdbPeerLink. A developer should be able to switch the instance at app construction and use the same screens to scan, listen, connect, exchange bytes and reconnect between an emulator and a phone.
+
+1. Define how a remote stream closing ends its LapisBt session. The regression test covers EOF without an Android Bluetooth broadcast and verifies that the same address can reconnect.
+2. Connect one known service UUID across two processes. The [ADB test harness](lapisbt-adb-testing/README.md) exercises the public connection API and session registry on an emulator and a phone.
+3. Add discovery and wire the debug implementation into the sample. Verify that discovering a peer leaves it disconnected until an app connects, and that trying to connect before the peer is listening produces a connection failure.
+4. Verify the setup in a separate consumer app, then add a three-device regression where killing one peer during a read leaves the other session usable.
+
+Automated native Bluetooth tests between AVDs are follow-up work. Manual checks with Android Emulator 37.2.13 and AVDs on API 34 and 35 demonstrated Classic discovery, insecure RFCOMM by UUID, bidirectional bytes and reconnection.
+
 ## 6–7. Let raw Bluetooth and RPC coexist
 
 - [ ] **6. Return a session for each successful connect or accept.** A session owns one live socket, its remote address, its service UUID, and its close operation. Keep the current address-based calls as compatibility wrappers with a documented rule for choosing the connection. **Depends on 4. Done when** reconnecting to the same address and UUID creates a distinct session, and a late close or read failure from the old session leaves the new one usable. [Core API](lapisbt/src/main/java/com/elianfabian/lapisbt/LapisBt.kt)

@@ -18,6 +18,18 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlin.coroutines.cancellation.CancellationException
 
+/**
+ * Runs Android hardware-test commands in a foreground service without opening an activity.
+ *
+ * Subclasses declare a connected-device foreground service in their test APK and implement
+ * [handleCommand]. For entry points invoked by ADB, protect the exported service with
+ * `android.permission.DUMP` so regular apps cannot send test commands.
+ *
+ * Each command runs in its own child coroutine on the main dispatcher. Use a background
+ * dispatcher for blocking work. The runner can send `test-status` with a `status` string
+ * to update the silent, low-priority notification. Destroying the service cancels its
+ * commands and removes its notification.
+ */
 abstract class HardwareTestService : Service() {
 	protected abstract val notificationTitle: String
 	protected val testScope = CoroutineScope(Dispatchers.Main.immediate + SupervisorJob())
@@ -57,6 +69,7 @@ abstract class HardwareTestService : Service() {
 		return START_NOT_STICKY
 	}
 
+	/** Handles a test command after the service has entered the foreground. */
 	protected abstract suspend fun handleCommand(action: String, intent: Intent)
 
 	protected open fun onCommandFailed(action: String, error: Exception) {

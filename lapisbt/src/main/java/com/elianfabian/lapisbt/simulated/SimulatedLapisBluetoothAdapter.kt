@@ -14,6 +14,7 @@ internal class SimulatedLapisBluetoothAdapter(
 	private val config: SimulatedBluetoothConfiguration,
 	private val environment: SimulatedBluetoothEnvironment,
 	context: Context?,
+	private val transport: SimulatedRfcommTransport? = null,
 ) : LapisBluetoothAdapter {
 
 	private val _realAdapter = if (context != null) {
@@ -116,6 +117,7 @@ internal class SimulatedLapisBluetoothAdapter(
 	}
 
 	override fun listenUsingInsecureRfcommWithServiceRecord(name: String, uuid: UUID): LapisBluetoothServerSocket {
+		if (transport != null) return transport.listen(uuid, ::getRemoteDevice)
 		val serverSocket = SimulatedLapisBluetoothServerSocket(
 			environment = environment,
 			address = address,
@@ -128,10 +130,11 @@ internal class SimulatedLapisBluetoothAdapter(
 	override fun getRemoteDevice(address: String): LapisBluetoothDevice {
 		return SimulatedLapisBluetoothDevice(
 			address = address,
-			name = null,
+			name = transport?.getDeviceName(address),
 			bluetoothEvents = bluetoothEvents,
 			environment = environment,
-			requesterAddress = this.address
+			requesterAddress = this.address,
+			transport = transport,
 		)
 	}
 

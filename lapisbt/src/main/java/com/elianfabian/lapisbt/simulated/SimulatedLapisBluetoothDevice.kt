@@ -23,6 +23,7 @@ internal data class SimulatedLapisBluetoothDevice(
 	private val bluetoothEvents: SimulatedLapisBluetoothEvents,
 	internal val environment: SimulatedBluetoothEnvironment,
 	var requesterAddress: String = "",
+	private val transport: SimulatedRfcommTransport? = null,
 ) : LapisBluetoothDevice {
 
 	private var _isConnected: Boolean = false
@@ -81,6 +82,7 @@ internal data class SimulatedLapisBluetoothDevice(
 	}
 
 	override fun createInsecureRfcommSocketToServiceRecord(uuid: UUID): LapisBluetoothSocket {
+		if (transport != null) return transport.createSocket(this, uuid)
 		return environment.requestConnection(requesterAddress, address, uuid, isSecureRequest = false) ?: SimulatedLapisBluetoothSocket(
 			remoteDevice = this,
 			connectSuccess = false,

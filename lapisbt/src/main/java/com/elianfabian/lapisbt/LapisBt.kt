@@ -341,7 +341,7 @@ public interface LapisBt {
 	 * execute sequentially.
 	 *
 	 * @param action A lambda providing access to the [InputStream].
-	 * @return True if the operation completed without exceptions, false otherwise.
+	 * @return True if the operation completed without exceptions or reaching the end of the stream, false otherwise.
 	 */
 	public suspend fun receiveData(deviceAddress: BluetoothDevice.Address, action: suspend (stream: InputStream) -> Unit): Boolean
 

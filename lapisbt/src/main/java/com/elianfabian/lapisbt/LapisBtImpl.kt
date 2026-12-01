@@ -51,6 +51,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.EOFException
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -646,7 +648,9 @@ internal class LapisBtImpl(
 				if (!ownsSocket(deviceAddress, clientSocket)) return@withContext false
 
 				try {
-					action(clientSocket.inputStream)
+					val stream = EndOfStreamTrackingInputStream(clientSocket.inputStream)
+					action(stream)
+					if (stream.reachedEnd) throw EOFException("Remote stream closed")
 				}
 				catch (e: IOException) {
 					logger.error(TAG, e) {
@@ -699,6 +703,21 @@ internal class LapisBtImpl(
 
 				return@withContext true
 			}
+		}
+	}
+
+	private class EndOfStreamTrackingInputStream(stream: InputStream) : FilterInputStream(stream) {
+		var reachedEnd = false
+			private set
+
+		override fun read(): Int = recordEnd(super.read())
+
+		override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+			recordEnd(super.read(buffer, offset, length))
+
+		private fun recordEnd(result: Int): Int {
+			if (result == -1) reachedEnd = true
+			return result
 		}
 	}
 

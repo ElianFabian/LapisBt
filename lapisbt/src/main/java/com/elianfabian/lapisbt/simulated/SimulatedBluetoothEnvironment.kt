@@ -84,11 +84,23 @@ public class SimulatedBluetoothEnvironment internal constructor(
 		useAndroidState = false,
 	)
 
+	public fun createDevice(
+		address: String,
+		transport: SimulatedRfcommTransport,
+		name: String? = null,
+	): SimulatedBluetoothDevice = createDevice(
+		address = address,
+		name = name,
+		useAndroidState = false,
+		transport = transport,
+	)
+
 	private fun createDevice(
 		address: String = generateAddress(),
 		name: String? = null,
 		config: SimulatedBluetoothConfiguration = globalConfig.copy(),
 		useAndroidState: Boolean,
+		transport: SimulatedRfcommTransport? = null,
 	): SimulatedBluetoothDevice {
 		check(!_isDisposed) {
 			"Environment is disposed"
@@ -115,6 +127,7 @@ public class SimulatedBluetoothEnvironment internal constructor(
 			config = config,
 			environment = this,
 			context = context,
+			transport = transport,
 		)
 
 		adapter.address = address
