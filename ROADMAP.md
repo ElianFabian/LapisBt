@@ -39,7 +39,7 @@ Offer an optional debug implementation of `LapisBt` over AdbPeerLink. A develope
 
 1. Define how a remote stream closing ends its LapisBt session. The regression test covers EOF without an Android Bluetooth broadcast and verifies that the same address can reconnect.
 2. Connect one known service UUID across two processes. The [ADB test harness](lapisbt-adb-testing/README.md) exercises the public connection API and session registry on an emulator and a phone.
-3. Add discovery and wire the debug implementation into the sample. Verify that discovering a peer leaves it disconnected until an app connects, and that trying to connect before the peer is listening produces a connection failure.
+3. Use the [optional ADB factory](lapisbt-adb/README.md) to expose discovery and the existing LapisBt connection methods. The sample can opt in to the fake on its manual screen. Verify that discovering a peer leaves it disconnected until an app connects, and that connection failure leaves the peer available for a retry.
 4. Verify the setup in a separate consumer app, then add a three-device regression where killing one peer during a read leaves the other session usable.
 
 Automated native Bluetooth tests between AVDs are follow-up work. Manual checks with Android Emulator 37.2.13 and AVDs on API 34 and 35 demonstrated Classic discovery, insecure RFCOMM by UUID, bidirectional bytes and reconnection.

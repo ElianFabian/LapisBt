@@ -43,5 +43,5 @@ adbPeerLinkCheckout.orNull?.takeIf { it.isNotBlank() }?.let { checkout ->
 			substitute(module("dev.adbpeerlink:adbpeerlink")).using(project(":adbpeerlink"))
 		}
 	}
-	include(":lapisbt-adb-testing")
+	include(":lapisbt-adb", ":lapisbt-adb-testing")
 }

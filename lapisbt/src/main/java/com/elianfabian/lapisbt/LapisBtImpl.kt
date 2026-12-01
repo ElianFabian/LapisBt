@@ -1457,7 +1457,7 @@ internal class LapisBtImpl(
 		try {
 			if (!androidHelper.isBluetoothConnectGranted()) return LapisBt.ConnectionResult.MissingPermission
 			val device = socket.remoteDevice.toModel(connectionState = BluetoothDevice.ConnectionState.Connected)
-			if (_isDisposed || _activeSessions.value.containsKey(device.address)) {
+			if (_isDisposed || !socket.isConnected || _activeSessions.value.containsKey(device.address)) {
 				return LapisBt.ConnectionResult.CouldNotConnect
 			}
 			if (!lapisAdapter.isEnabled) return LapisBt.ConnectionResult.BluetoothDisabled

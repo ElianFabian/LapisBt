@@ -1,4 +1,4 @@
-package com.elianfabian.lapisbt.adb.testing
+package com.elianfabian.lapisbt.adb
 
 import adbpeerlink.Peer
 import adbpeerlink.PeerLink
@@ -51,7 +51,7 @@ class AdbBluetoothIdentityTest {
 			val uuid = UUID.randomUUID()
 			val lapisBt = environment.createDevice(
 				address = local.bluetoothAddress(),
-				transport = AdbRfcommTransport(link, uuid),
+				transport = AdbRfcommTransport(MutableStateFlow(link)),
 			).lapisBt
 
 			val result = lapisBt.connectToDeviceWithoutPairing(BluetoothDevice.Address(address), uuid)

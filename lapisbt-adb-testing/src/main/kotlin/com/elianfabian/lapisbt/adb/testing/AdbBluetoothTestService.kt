@@ -7,6 +7,8 @@ import android.content.Intent
 import android.util.Log
 import com.elianfabian.lapisbt.LapisBt
 import com.elianfabian.lapisbt.LapisBtSession
+import com.elianfabian.lapisbt.adb.createBluetoothPeer
+import com.elianfabian.lapisbt.adb.newSimulatedInstanceOverAdb
 import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.testing.HardwareTestService
 import java.io.DataInputStream
@@ -41,21 +43,23 @@ class AdbBluetoothTestService : HardwareTestService() {
 		}
 	}
 
-	private suspend fun runScenario(link: PeerLink) {
-		val environment = LapisBt.newSimulatedBluetoothEnvironment()
+	private suspend fun runScenario(link: PeerLink) = coroutineScope {
+		val lapisBt = LapisBt.newSimulatedInstanceOverAdb(link = link, scope = this)
 		try {
 			val peerId = link.localPeer.id
-			val localAddress = link.localPeer.bluetoothAddress()
-			val lapisBt = environment.createDevice(
-				address = localAddress,
-				name = link.localPeer.name,
-				transport = AdbRfcommTransport(link, serviceUuid),
-			).lapisBt
+			val localAddress = requireNotNull(link.localPeer.metadata)
 			withTimeout(25_000.milliseconds) {
 				val remotePeer = link.peers.first { peers -> peers.any { it.id != peerId } }.single()
-				val remoteAddress = BluetoothDevice.Address(remotePeer.bluetoothAddress())
+				val remoteAddress = BluetoothDevice.Address(requireNotNull(remotePeer.metadata))
 				check(remoteAddress.value != localAddress)
 				check(lapisBt.bluetoothDeviceName.value == link.localPeer.name)
+				check(lapisBt.startScan() == LapisBt.ScanResult.Success)
+				val discovered = lapisBt.scannedDevices.first { results ->
+					results.any { it.device.address == remoteAddress }
+				}.single { it.device.address == remoteAddress }
+				check(discovered.device.name == remotePeer.name)
+				check(lapisBt.activeSessions.value.isEmpty())
+				check(lapisBt.stopScan())
 				if (peerId == "A") {
 					val first = lapisBt.connectToDeviceWithoutPairing(remoteAddress, serviceUuid).session()
 					check(first.remoteDevice.address == remoteAddress)
@@ -110,10 +114,10 @@ class AdbBluetoothTestService : HardwareTestService() {
 					}
 				}
 			}
-			Log.i(TAG, "$peerId ($localAddress) passed exchange, EOF, and reconnect")
+			Log.i(TAG, "$peerId ($localAddress) passed scan, exchange, EOF, and reconnect")
 		}
 		finally {
-			environment.dispose()
+			lapisBt.dispose()
 		}
 	}
 

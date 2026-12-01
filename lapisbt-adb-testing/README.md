@@ -30,5 +30,5 @@ If the Android ID is unavailable, the service uses a UUID saved in the app's pri
 The advertised name is the device's Bluetooth name when available, or its Android model label.
 AVDs can share a display name. If cloned AVDs also share an Android ID, connections to their
 ambiguous address fail instead of selecting a peer arbitrarily.
-The prototype uses one known service UUID. LapisBt scan integration and a consumer-facing factory
-are the next steps toward running an ordinary app with the fake.
+The test calls the [optional ADB factory](../lapisbt-adb/README.md), verifies discovery through
+LapisBt, and exercises one service UUID through the public connection API.

@@ -1,10 +1,11 @@
-package com.elianfabian.lapisbt.adb.testing
+package com.elianfabian.lapisbt.adb
 
 import adbpeerlink.Peer
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.provider.Settings
+import androidx.annotation.RestrictTo
 import com.elianfabian.lapisbt.LapisBt
 import java.io.IOException
 import java.security.MessageDigest
@@ -12,7 +13,8 @@ import java.util.Locale
 import java.util.UUID
 
 @SuppressLint("HardwareIds", "MissingPermission")
-internal fun Context.createBluetoothPeer(peerId: String): Peer {
+@RestrictTo(RestrictTo.Scope.LIBRARY_GROUP)
+public fun Context.createBluetoothPeer(peerId: String): Peer {
 	val androidId = Settings.Secure.getString(contentResolver, Settings.Secure.ANDROID_ID)
 	val seed = if (androidId.isNullOrBlank()) {
 		val preferences = getSharedPreferences("lapisbt-adb-identity", Context.MODE_PRIVATE)

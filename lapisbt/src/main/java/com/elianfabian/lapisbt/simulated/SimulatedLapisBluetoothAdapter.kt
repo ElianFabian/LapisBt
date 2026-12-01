@@ -8,6 +8,8 @@ import com.elianfabian.lapisbt.abstraction.LapisBluetoothServerSocket
 import com.elianfabian.lapisbt.abstraction.impl.LapisBluetoothAdapterImpl
 import com.elianfabian.lapisbt.abstraction.impl.findBluetoothAdapter
 import java.util.UUID
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 internal class SimulatedLapisBluetoothAdapter(
 	private val bluetoothEvents: SimulatedLapisBluetoothEvents,
@@ -45,6 +47,7 @@ internal class SimulatedLapisBluetoothAdapter(
 		}
 
 	private var _isDiscovering: Boolean = false
+	private var discoveryJob: Job? = null
 	override val isDiscovering: Boolean
 		get() {
 			checkScanPermission()
@@ -95,6 +98,15 @@ internal class SimulatedLapisBluetoothAdapter(
 		environment.getScannableDevices(address).forEach { device ->
 			bluetoothEvents.emitDeviceFound(device, rssi = -60)
 		}
+		transport?.let { transport ->
+			discoveryJob = environment.scope.launch {
+				transport.discoveredDevices.collect { devices ->
+					devices.forEach { (address, name) ->
+						bluetoothEvents.emitDeviceFound(remoteDevice(address, name), rssi = -60)
+					}
+				}
+			}
+		}
 
 		return true
 	}
@@ -102,6 +114,8 @@ internal class SimulatedLapisBluetoothAdapter(
 	override fun cancelDiscovery(): Boolean {
 		checkScanPermission()
 		_isDiscovering = false
+		discoveryJob?.cancel()
+		discoveryJob = null
 		bluetoothEvents.emitDiscovering(false)
 		return true
 	}
@@ -127,10 +141,13 @@ internal class SimulatedLapisBluetoothAdapter(
 		return serverSocket
 	}
 
-	override fun getRemoteDevice(address: String): LapisBluetoothDevice {
+	override fun getRemoteDevice(address: String): LapisBluetoothDevice =
+		remoteDevice(address, transport?.getDeviceName(address))
+
+	private fun remoteDevice(address: String, name: String?): LapisBluetoothDevice {
 		return SimulatedLapisBluetoothDevice(
 			address = address,
-			name = transport?.getDeviceName(address),
+			name = name,
 			bluetoothEvents = bluetoothEvents,
 			environment = environment,
 			requesterAddress = this.address,

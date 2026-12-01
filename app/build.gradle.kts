@@ -6,18 +6,24 @@ plugins {
 	alias(libs.plugins.kotlinParcelize)
 }
 
+val useAdbSimulation = providers.gradleProperty("lapisbtAdbSample").map(String::toBoolean).getOrElse(false)
+
 android {
 	namespace = "com.elianfabian.lapisbt.app"
 	compileSdk = 36
 
 	defaultConfig {
-		applicationId = "com.elianfabian.lapisbt.app"
-		minSdk = 23
+		applicationId = if (useAdbSimulation) "com.elianfabian.lapisbt.app.adbsample" else "com.elianfabian.lapisbt.app"
+		minSdk = if (useAdbSimulation) 26 else 23
 		targetSdk = 36
 		versionCode = 1
 		versionName = "1.0"
 
 		testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+	}
+
+	sourceSets.named("main") {
+		kotlin.directories += if (useAdbSimulation) "src/adb/kotlin" else "src/bluetooth/kotlin"
 	}
 
 	buildTypes {
@@ -48,6 +54,7 @@ android {
 dependencies {
 
 	implementation(project(":lapisbt"))
+	if (useAdbSimulation) implementation(project(":lapisbt-adb"))
 	implementation(project(":lapisbt-rpc"))
 
 	implementation(libs.kotlinxCoroutinesAndroid)

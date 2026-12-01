@@ -27,16 +27,10 @@ android {
 			jvmTarget = JvmTarget.JVM_11
 		}
 	}
-	testOptions {
-		unitTests.isReturnDefaultValues = true
-	}
 }
 
 dependencies {
-	implementation(project(":lapisbt"))
-	implementation("dev.adbpeerlink:adbpeerlink:0.2.0")
+	implementation(project(":lapisbt-adb"))
 	implementation(libs.androidx.coreKtx)
 	implementation(libs.kotlinxCoroutinesAndroid)
-	testImplementation(libs.junit)
-	testImplementation(libs.kotlinxCoroutinesTest)
 }

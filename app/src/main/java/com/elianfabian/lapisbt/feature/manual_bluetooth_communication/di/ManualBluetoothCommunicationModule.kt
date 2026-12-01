@@ -1,10 +1,10 @@
 package com.elianfabian.lapisbt.feature.manual_bluetooth_communication.di
 
-import com.elianfabian.lapisbt.LapisBt
 import com.elianfabian.lapisbt.app.common.data.AccessFineLocationPermissionController
 import com.elianfabian.lapisbt.app.common.data.BluetoothPermissionController
 import com.elianfabian.lapisbt.app.common.data.PostNotificationsPermissionController
 import com.elianfabian.lapisbt.app.common.di.lookupApplicationContext
+import com.elianfabian.lapisbt.app.common.di.lookupApplicationScope
 import com.elianfabian.lapisbt.app.common.domain.AndroidHelper
 import com.elianfabian.lapisbt.app.common.domain.NotificationController
 import com.elianfabian.lapisbt.app.common.domain.StorageController
@@ -19,7 +19,7 @@ object ManualBluetoothCommunicationModule : ServiceModule {
 	override fun bindModuleServices(serviceBinder: ServiceBinder) {
 		val applicationContext = serviceBinder.lookupApplicationContext()
 
-		val lapisBt = LapisBt.newInstance(applicationContext)
+		val lapisBt = newManualLapisBt(applicationContext, serviceBinder.lookupApplicationScope())
 		val androidHelper = serviceBinder.lookup<AndroidHelper>()
 		val bluetoothPermissionController = serviceBinder.lookup<BluetoothPermissionController>()
 		val notificationController = serviceBinder.lookup<NotificationController>()
