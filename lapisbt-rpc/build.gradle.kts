@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.dsl.KotlinVersion
 
 plugins {
 	alias(libs.plugins.androidLibrary)
@@ -32,6 +33,8 @@ android {
 		explicitApi()
 		compilerOptions {
 			jvmTarget = JvmTarget.JVM_11
+			languageVersion = KotlinVersion.KOTLIN_2_0
+			apiVersion = KotlinVersion.KOTLIN_2_0
 		}
 	}
 	testOptions {

@@ -29,6 +29,8 @@ android {
 		explicitApi()
 		compilerOptions {
 			jvmTarget = JvmTarget.JVM_11
+			languageVersion = KotlinVersion.KOTLIN_2_0
+			apiVersion = KotlinVersion.KOTLIN_2_0
 		}
 	}
 }

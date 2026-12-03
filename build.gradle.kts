@@ -29,6 +29,9 @@ subprojects {
 
 		plugins.withId("com.android.library") {
 			plugins.apply("maven-publish")
+			// Publish the compatible stdlib version instead of the compiler's default.
+			val kotlinConsumer = libs.findVersion("kotlinConsumer").get().requiredVersion
+			dependencies.add("implementation", "org.jetbrains.kotlin:kotlin-stdlib:$kotlinConsumer")
 			configure<LibraryExtension> {
 				publishing {
 					singleVariant("release") {

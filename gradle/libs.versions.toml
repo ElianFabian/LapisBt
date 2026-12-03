@@ -36,11 +36,12 @@ kotlinCoroutines = "1.8.1"
 
 agp = "9.2.1"
 kotlin = "2.2.21"
+kotlinConsumer = "2.0.21"
 kotlinParcelize = "2.2.21"
 appcompat = "1.7.1"
 material = "1.13.0"
 activity = "1.12.0"
-annotationJvm = "1.10.0"
+annotationJvm = "1.9.1"
 
 
 [libraries]

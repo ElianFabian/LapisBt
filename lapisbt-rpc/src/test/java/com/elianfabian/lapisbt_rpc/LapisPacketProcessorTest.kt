@@ -209,6 +209,7 @@ class LapisPacketProcessorTest {
 		assertRoundTrip(ByteArray(1_024) { 42 }, frameCount = 1, compressed = true, cipher = cipher)
 	}
 
+	@OptIn(ExperimentalStdlibApi::class)
 	@Test
 	fun `existing request and completion wire bytes remain compatible`() = runBlocking {
 		val requestType = CompleteBluetoothPacket.Type.Request

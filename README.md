@@ -19,6 +19,8 @@ On top of this robust foundation, LapisBt provides a type-safe Remote Procedure 
 
 ## Installation
 
+The published `lapisbt`, `lapisbt-rpc`, and `lapisbt-logger` artifacts target Kotlin 2.0.
+
 Add JitPack to the dependency repositories in your root `settings.gradle.kts`.
 
 ```kotlin
