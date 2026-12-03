@@ -7,7 +7,7 @@ internal sealed interface LapisRpcPacket {
 		override val requestId: Int,
 		val serviceName: String,
 		val methodName: String,
-		val rawArguments: Map<String, ByteArray>,
+		val rawArguments: Map<String, ByteArray?>,
 		val rawMetadata: ByteArray,
 	) : LapisRpcPacket {
 		override fun equals(other: Any?): Boolean {
@@ -33,7 +33,7 @@ internal sealed interface LapisRpcPacket {
 
 	data class Response(
 		override val requestId: Int,
-		val rawData: ByteArray,
+		val rawData: ByteArray?,
 	) : LapisRpcPacket {
 		override fun equals(other: Any?): Boolean {
 			if (this === other) return true
@@ -92,7 +92,7 @@ internal sealed interface LapisRpcPacket {
 			override val requestId: Int,
 			override val flowId: Int,
 			override val parameterName: String,
-			val rawData: ByteArray,
+			val rawData: ByteArray?,
 		) : FlowParameter {
 			override fun equals(other: Any?): Boolean {
 				if (this === other) return true

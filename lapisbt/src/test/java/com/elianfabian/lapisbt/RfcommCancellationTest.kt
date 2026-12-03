@@ -220,7 +220,7 @@ class RfcommCancellationTest {
 	private class Fixture(
 		denyListen: Boolean = false,
 		denyAccept: Boolean = false,
-		socketFactory: ((LapisBluetoothDevice) -> LapisBluetoothSocket)? = null,
+		socketFactory: ((device: LapisBluetoothDevice) -> LapisBluetoothSocket)? = null,
 	) {
 		init { Dispatchers.setMain(UnconfinedTestDispatcher()) }
 

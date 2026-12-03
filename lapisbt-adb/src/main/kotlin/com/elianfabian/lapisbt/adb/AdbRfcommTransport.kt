@@ -74,7 +74,7 @@ internal class AdbRfcommTransport(
 
 	override fun listen(
 		serviceUuid: UUID,
-		remoteDevice: (String) -> LapisBluetoothDevice,
+		remoteDevice: (address: String) -> LapisBluetoothDevice,
 	): LapisBluetoothServerSocket {
 		val link = activeLink()
 		val service = serviceUuid.toString().encodeToByteArray()

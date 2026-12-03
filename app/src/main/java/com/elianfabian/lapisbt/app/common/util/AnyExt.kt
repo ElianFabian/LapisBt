@@ -7,7 +7,7 @@ package com.elianfabian.lapisbt.app.common.util
 inline fun <T> T.printlnSelf(
 	prefix: String = "",
 	suffix: String = "",
-	block: (T) -> Any? = { it },
+	block: (value: T) -> Any? = { value -> value },
 ) = also {
 	println("$prefix${block(this)}$suffix")
 }

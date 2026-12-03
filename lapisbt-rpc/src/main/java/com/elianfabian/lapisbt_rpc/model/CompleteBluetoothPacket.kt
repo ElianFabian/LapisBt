@@ -34,12 +34,12 @@ public data class CompleteBluetoothPacket(
 		Handshake(11);
 
 		public companion object {
-			private val map = entries.associateBy(Type::byteValue)
+			private val _map = entries.associateBy(Type::byteValue)
 
 			/**
 			 * Resolves a [Type] from its raw [Byte] value.
 			 */
-			public fun fromByte(byte: Byte): Type = map[byte] ?: throw IllegalArgumentException("Unknown type byte: $byte")
+			public fun fromByte(byte: Byte): Type = _map[byte] ?: throw IllegalArgumentException("Unknown type byte: $byte")
 		}
 	}
 }

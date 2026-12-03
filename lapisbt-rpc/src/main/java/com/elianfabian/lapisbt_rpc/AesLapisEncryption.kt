@@ -10,11 +10,11 @@ import javax.crypto.spec.SecretKeySpec
  *
  * This implementation prepends a 12-byte random IV to the ciphertext.
  *
- * @param key The 128, 192, or 256-bit AES key.
+ * @param _key The 128, 192, or 256-bit AES key.
  */
-internal class AesLapisEncryption(private val key: ByteArray) : LapisEncryption {
+internal class AesLapisEncryption(private val _key: ByteArray) : LapisEncryption {
 
-	override val sessionKey: ByteArray get() = key
+	override val sessionKey: ByteArray get() = _key
 
 	companion object {
 		private const val ALGORITHM = "AES/GCM/NoPadding"
@@ -22,16 +22,16 @@ internal class AesLapisEncryption(private val key: ByteArray) : LapisEncryption 
 		private const val TAG_LENGTH_BITS = 128
 	}
 
-	private val secretKeySpec = SecretKeySpec(key, "AES")
-	private val secureRandom = SecureRandom()
+	private val _secretKeySpec = SecretKeySpec(_key, "AES")
+	private val _secureRandom = SecureRandom()
 
 	override fun encrypt(data: ByteArray, associatedData: ByteArray?): ByteArray {
 		val iv = ByteArray(IV_LENGTH_BYTES)
-		secureRandom.nextBytes(iv)
+		_secureRandom.nextBytes(iv)
 
 		val cipher = Cipher.getInstance(ALGORITHM)
 		val parameterSpec = GCMParameterSpec(TAG_LENGTH_BITS, iv)
-		cipher.init(Cipher.ENCRYPT_MODE, secretKeySpec, parameterSpec)
+		cipher.init(Cipher.ENCRYPT_MODE, _secretKeySpec, parameterSpec)
 
 		associatedData?.let {
 			cipher.updateAAD(it)
@@ -59,7 +59,7 @@ internal class AesLapisEncryption(private val key: ByteArray) : LapisEncryption 
 
 		val cipher = Cipher.getInstance(ALGORITHM)
 		val parameterSpec = GCMParameterSpec(TAG_LENGTH_BITS, iv)
-		cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, parameterSpec)
+		cipher.init(Cipher.DECRYPT_MODE, _secretKeySpec, parameterSpec)
 
 		associatedData?.let {
 			cipher.updateAAD(it)

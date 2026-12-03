@@ -33,7 +33,7 @@ sealed interface DeviceSelection {
 fun DeviceSelector(
 	connectedDevices: List<BluetoothDevice>,
 	deviceSelection: DeviceSelection,
-	onSelectDevice: (BluetoothDevice) -> Unit,
+	onSelectDevice: (device: BluetoothDevice) -> Unit,
 	onSelectAll: (() -> Unit)? = null,
 	modifier: Modifier = Modifier,
 ) {

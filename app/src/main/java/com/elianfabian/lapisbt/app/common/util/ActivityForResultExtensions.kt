@@ -22,7 +22,7 @@ private fun <I, O, A, B> registerForActivityResultCallbackInternal(
 	) -> ActivityResultLauncher<I>,
 ): (input: A, callback: (result: B) -> Unit) -> Unit {
 
-	var callbackRef: ((B) -> Unit)? = null
+	var callbackRef: ((result: B) -> Unit)? = null
 
 	val resultLauncher = registerForActivityResult(contract) { result ->
 		callbackRef?.invoke(transformOutput(result))
@@ -188,7 +188,7 @@ fun <I, O, B> ComponentActivity.registerForActivityResultSuspend(
 	contract: ActivityResultContract<I, O>,
 	input: I,
 	transformOutput: (output: O) -> B,
-): suspend (I) -> B {
+): suspend (input: I) -> B {
 	val function = registerForActivityResultSuspend(
 		contract = contract,
 		transformOutput = transformOutput,
@@ -340,7 +340,7 @@ fun <I, O, B> Fragment.registerForActivityResultSuspend(
 	contract: ActivityResultContract<I, O>,
 	input: I,
 	transformOutput: (output: O) -> B,
-): suspend (I) -> B {
+): suspend (input: I) -> B {
 	val function = registerForActivityResultSuspend(
 		contract = contract,
 		transformOutput = transformOutput,

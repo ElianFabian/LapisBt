@@ -4,6 +4,7 @@ import com.elianfabian.lapisbt.logger.LapisLogger
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.debug
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.error
 import com.elianfabian.lapisbt_rpc.exception.LapisRemoteException
+import com.elianfabian.lapisbt_rpc.RpcMethodContract
 import com.elianfabian.lapisbt_rpc.method_adapter.BluetoothDeviceRpc
 import com.elianfabian.lapisbt_rpc.method_adapter.LapisMethodAdapter
 import com.elianfabian.lapisbt_rpc.method_adapter.LapisServerService
@@ -19,6 +20,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeout
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 import java.util.concurrent.ConcurrentHashMap
@@ -29,11 +31,13 @@ import kotlin.coroutines.intrinsics.intercepted
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlin.coroutines.startCoroutine
-import kotlin.reflect.KClass
+import java.lang.reflect.Type
+import kotlin.time.Duration
 
 internal class SuspendMethodAdapter(
-	private val bluetoothDeviceRpc: BluetoothDeviceRpc,
-	private val logger: LapisLogger,
+	private val _bluetoothDeviceRpc: BluetoothDeviceRpc,
+	private val _logger: LapisLogger,
+	private val _callTimeout: Duration,
 ) : LapisMethodAdapter {
 
 	private val _scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -46,69 +50,70 @@ internal class SuspendMethodAdapter(
 		failPendingCalls(cause)
 	}
 
-	override fun getOutputType(method: Method): KClass<*> {
-		return method.getSuspendReturnType().kotlin
+	override fun getOutputType(method: Method): Type {
+		return method.getSuspendReturnType()
 	}
 
 	override fun shouldIntercept(method: Method): Boolean = method.isSuspend()
 
 	override fun functionCall(
-		serviceInterface: Class<*>,
-		method: Method,
+		serviceName: String,
+		contract: RpcMethodContract,
 		args: Array<out Any?>?,
 	): Any {
 		@Suppress("UNCHECKED_CAST")
 		val continuation = args.orEmpty().last() as Continuation<Any?>
 		return try {
 
-			val rpcBlock = suspend {
-				suspendCancellableCoroutine { cancellableContinuation ->
-					val requestId = bluetoothDeviceRpc.registerClientRequest(method)
+			val request = suspend {
+				suspendCancellableCoroutine<Any?> { cancellableContinuation ->
+					val requestId = _bluetoothDeviceRpc.registerClientRequest(contract.method)
 					_pendingContinuationsByRequestId[requestId] = cancellableContinuation
 
 					val sending = _scope.launch(start = CoroutineStart.LAZY) {
-						logger.debug(TAG) {
+						_logger.debug(TAG) {
 							"start sendRequest: $requestId"
 						}
 						try {
-							bluetoothDeviceRpc.sendRequest(
+							_bluetoothDeviceRpc.sendRequest(
 								requestId = requestId,
-								serviceInterface = serviceInterface,
-								method = method,
+								serviceName = serviceName,
+								contract = contract,
 								args = args.orEmpty().dropLast(1).toTypedArray(),
 							)
-							logger.debug(TAG) {
+							_logger.debug(TAG) {
 								"end sendRequest: $requestId"
 							}
 						}
 						catch (e: Throwable) {
-							logger.error(TAG, e) {
+							_logger.error(TAG, e) {
 								"Error sending request $requestId: ${e.message}"
 							}
-							bluetoothDeviceRpc.retireClientRequest(requestId)
+							_bluetoothDeviceRpc.retireClientRequest(requestId)
 							_pendingContinuationsByRequestId.remove(requestId)?.resumeWithException(e)
 						}
 					}
 					sending.invokeOnCompletion { cause ->
 						if (cause != null) {
-							bluetoothDeviceRpc.retireClientRequest(requestId)
+							_bluetoothDeviceRpc.retireClientRequest(requestId)
 							_pendingContinuationsByRequestId.remove(requestId)?.resumeWithException(cause)
 						}
 					}
 
 					cancellableContinuation.invokeOnCancellation { cause ->
-						logger.debug(TAG) {
+						_logger.debug(TAG) {
 							"Request(${_pendingContinuationsByRequestId.size}) $requestId cancelled. Cause: $cause"
 						}
 						if (_pendingContinuationsByRequestId.remove(requestId, cancellableContinuation) &&
-							bluetoothDeviceRpc.retireClientRequest(requestId)) {
-							bluetoothDeviceRpc.notifyClientCancellation(requestId, sending)
+							_bluetoothDeviceRpc.retireClientRequest(requestId)) {
+							_bluetoothDeviceRpc.notifyClientCancellation(requestId, sending)
 						}
 					}
 					sending.start()
 				}
 			}
 
+			val rpcBlock = suspend { if (_callTimeout.isFinite()) withTimeout(_callTimeout) { request() } else request() }
 			rpcBlock.startCoroutine(continuation)
 			COROUTINE_SUSPENDED
 		}
@@ -124,37 +129,38 @@ internal class SuspendMethodAdapter(
 		try {
 			val result = server.invokeSuspendMethod()
 
-			logger.debug(TAG) {
+			_logger.debug(TAG) {
 				"Received request ${request.requestId} ($request). Result: $result"
 			}
 
-			bluetoothDeviceRpc.sendResult(
+			_bluetoothDeviceRpc.sendResult(
 				requestId = request.requestId,
 				result = result,
+				declaredType = server.resultType,
 			)
 
-			bluetoothDeviceRpc.sendEnd(requestId = request.requestId)
+			_bluetoothDeviceRpc.sendEnd(requestId = request.requestId)
 		}
 		catch (e: Exception) {
 			val failure = if (e is InvocationTargetException) e.targetException else e
 			if (failure is CancellationException && !currentCoroutineContext().isActive) throw failure
-			logger.error(TAG, failure) {
+			_logger.error(TAG, failure) {
 				"Error processing request ${request.requestId}: ${failure.message}"
 			}
 			try {
-				bluetoothDeviceRpc.sendErrorMessage(request.requestId, failure.message ?: "Remote handler failed")
+				_bluetoothDeviceRpc.sendErrorMessage(request.requestId, failure.message ?: "Remote handler failed")
 			}
 			catch (cancellation: CancellationException) {
 				throw cancellation
 			}
 			catch (sendFailure: Exception) {
-				logger.error(TAG, sendFailure) { "Failed to send error for request ${request.requestId}" }
+				_logger.error(TAG, sendFailure) { "Failed to send error for request ${request.requestId}" }
 			}
 		}
 	}
 
 	override fun onEnd(requestId: Int) {
-		logger.debug(TAG) {
+		_logger.debug(TAG) {
 			"Request $requestId finished"
 		}
 		_pendingContinuationsByRequestId.remove(requestId)?.resumeWithException(
@@ -163,21 +169,21 @@ internal class SuspendMethodAdapter(
 	}
 
 	override fun onResult(requestId: Int, result: Any?) {
-		logger.debug(TAG) {
+		_logger.debug(TAG) {
 			"Received result for request $requestId: $result"
 		}
 		_pendingContinuationsByRequestId.remove(requestId)?.resume(result)
 	}
 
 	override fun onErrorMessage(requestId: Int, throwable: Throwable) {
-		logger.error(TAG) {
+		_logger.error(TAG) {
 			"onErrorMessage($throwable)"
 		}
 		_pendingContinuationsByRequestId.remove(requestId)?.resumeWithException(throwable)
 	}
 
 	override suspend fun onAllRequestsFailed(throwable: Throwable) {
-		logger.error(TAG) {
+		_logger.error(TAG) {
 			"onAllRequestsFailed resume with exception: $throwable | ${currentCoroutineContext()}"
 		}
 		failPendingCalls(throwable)

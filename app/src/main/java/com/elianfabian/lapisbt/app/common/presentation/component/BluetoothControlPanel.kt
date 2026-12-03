@@ -41,7 +41,7 @@ fun BluetoothControlPanel(
 	useSecureConnection: Boolean,
 	onToggleScan: () -> Unit,
 	onToggleServer: () -> Unit,
-	onCheckSecureConnection: (Boolean) -> Unit,
+	onCheckSecureConnection: (isSecure: Boolean) -> Unit,
 	modifier: Modifier = Modifier,
 ) {
 	val haptics = LocalHapticFeedback.current

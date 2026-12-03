@@ -12,17 +12,17 @@ public class LapisBtSession internal constructor(
 	public val serviceUuid: UUID,
 	internal val socket: LapisBluetoothSocket,
 	private val connected: () -> Boolean,
-	private val send: suspend (suspend (OutputStream) -> Unit) -> Boolean,
-	private val receive: suspend (suspend (InputStream) -> Unit) -> Boolean,
+	private val send: suspend (action: suspend (output: OutputStream) -> Unit) -> Boolean,
+	private val receive: suspend (action: suspend (input: InputStream) -> Unit) -> Boolean,
 	private val closeConnection: suspend () -> Boolean,
 ) {
 	public val isConnected: Boolean get() = connected()
 
 	/** Writes to this session. Returns false if it has already ended. */
-	public suspend fun sendData(action: suspend (OutputStream) -> Unit): Boolean = send(action)
+	public suspend fun sendData(action: suspend (output: OutputStream) -> Unit): Boolean = send(action)
 
 	/** Reads from this session. Returns false if the session has ended or the reader reaches EOF. */
-	public suspend fun receiveData(action: suspend (InputStream) -> Unit): Boolean = receive(action)
+	public suspend fun receiveData(action: suspend (input: InputStream) -> Unit): Boolean = receive(action)
 
 	/** Disconnects this session. Calling it again returns false. */
 	public suspend fun disconnect(): Boolean = closeConnection()

@@ -12,8 +12,8 @@ import javax.crypto.Cipher
  * approximately 190 bytes with OAEP padding.
  */
 internal class AsymmetricLapisEncryption(
-	private val keyPair: KeyPair,
-	private val remotePublicKey: PublicKey,
+	private val _keyPair: KeyPair,
+	private val _remotePublicKey: PublicKey,
 ) : LapisEncryption {
 
 	companion object {
@@ -23,13 +23,13 @@ internal class AsymmetricLapisEncryption(
 	override fun encrypt(data: ByteArray, associatedData: ByteArray?): ByteArray {
 		// Associated data is not supported for standard RSA
 		val cipher = Cipher.getInstance(ALGORITHM)
-		cipher.init(Cipher.ENCRYPT_MODE, remotePublicKey)
+		cipher.init(Cipher.ENCRYPT_MODE, _remotePublicKey)
 		return cipher.doFinal(data)
 	}
 
 	override fun decrypt(data: ByteArray, associatedData: ByteArray?): ByteArray {
 		val cipher = Cipher.getInstance(ALGORITHM)
-		cipher.init(Cipher.DECRYPT_MODE, keyPair.private)
+		cipher.init(Cipher.DECRYPT_MODE, _keyPair.private)
 		return cipher.doFinal(data)
 	}
 }

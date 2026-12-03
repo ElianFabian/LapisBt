@@ -13,6 +13,7 @@ import java.io.OutputStream
 internal object LapisPacketSerializer {
 
 	private const val MAX_ARGUMENTS = 255
+	private const val NULL_VALUE_LENGTH = -1
 	private const val MIN_ARGUMENT_BYTES = Short.SIZE_BYTES + Int.SIZE_BYTES
 
 	fun serialize(stream: OutputStream, packet: LapisRpcPacket) {
@@ -27,13 +28,13 @@ internal object LapisPacketSerializer {
 				output.writeInt(packet.rawArguments.size)
 				for ((key, value) in packet.rawArguments) {
 					output.writeUTF(key)
-					output.writeByteArray(value)
+					output.writeValue(value)
 				}
 
 				output.writeByteArray(packet.rawMetadata)
 			}
 			is LapisRpcPacket.Response -> {
-				output.writeByteArray(packet.rawData)
+				output.writeValue(packet.rawData)
 			}
 			is LapisRpcPacket.ErrorResponse -> {
 				output.writeUTF(packet.message)
@@ -47,7 +48,7 @@ internal object LapisPacketSerializer {
 
 				when (packet) {
 					is LapisRpcPacket.FlowParameter.Emission -> {
-						output.writeByteArray(packet.rawData)
+						output.writeValue(packet.rawData)
 					}
 					is LapisRpcPacket.FlowParameter.Error -> {
 						output.writeUTF(packet.message)
@@ -77,9 +78,9 @@ internal object LapisPacketSerializer {
 					throw RpcPacketFormatException("Invalid RPC argument count: $argsSize")
 				}
 
-				val args = mutableMapOf<String, ByteArray>()
+				val args = mutableMapOf<String, ByteArray?>()
 				repeat(argsSize) {
-					args[input.readUTF()] = input.readByteArray()
+					args[input.readUTF()] = input.readValue()
 				}
 
 				LapisRpcPacket.Request(
@@ -93,7 +94,7 @@ internal object LapisPacketSerializer {
 			CompleteBluetoothPacket.Type.Response -> {
 				LapisRpcPacket.Response(
 					requestId = requestId,
-					rawData = input.readByteArray(),
+					rawData = input.readValue(),
 				)
 			}
 			CompleteBluetoothPacket.Type.ErrorResponse -> {
@@ -126,7 +127,7 @@ internal object LapisPacketSerializer {
 					requestId = requestId,
 					flowId = input.readInt(),
 					parameterName = input.readUTF(),
-					rawData = input.readByteArray(),
+					rawData = input.readValue(),
 				)
 			}
 			CompleteBluetoothPacket.Type.FlowParameterCompletion -> {
@@ -160,11 +161,21 @@ internal object LapisPacketSerializer {
 		write(bytes)
 	}
 
-	private class PacketInput(private val source: InputStream) : DataInputStream(source) {
-		fun hasBytes(count: Int): Boolean = source !is ByteArrayInputStream || count <= source.available()
+	private fun DataOutputStream.writeValue(bytes: ByteArray?) {
+		if (bytes == null) writeInt(NULL_VALUE_LENGTH) else writeByteArray(bytes)
+	}
 
-		fun readByteArray(): ByteArray {
+	private class PacketInput(private val _source: InputStream) : DataInputStream(_source) {
+		fun hasBytes(count: Int): Boolean = _source !is ByteArrayInputStream || count <= _source.available()
+
+		fun readValue(): ByteArray? {
 			val size = readInt()
+			return if (size == NULL_VALUE_LENGTH) null else readByteArray(size)
+		}
+
+		fun readByteArray(): ByteArray = readByteArray(readInt())
+
+		private fun readByteArray(size: Int): ByteArray {
 			if (size !in 0..MAX_PAYLOAD_BYTES || !hasBytes(size)) {
 				throw RpcPacketFormatException("Invalid RPC field length: $size")
 			}

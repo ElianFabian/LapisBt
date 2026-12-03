@@ -167,7 +167,7 @@ interface MyService {
 #### 2. Implement and Register the Server
 
 ```kotlin
-import com.elianfabian.lapisbt_rpc.registerBluetoothServerService
+import com.elianfabian.lapisbt_rpc.registerServer
 
 class MyServiceServer : MyService {
 
@@ -180,27 +180,29 @@ class MyServiceServer : MyService {
 
 // In your ViewModel/Service:
 val lapisBt = LapisBt.newInstance(context)
-val lapisBtRpc = LapisBtRpc.newInstance(lapisBt)
-
-lapisBtRpc.registerBluetoothServerService<MyService>(
-    deviceAddress = remoteDeviceAddress,
-    server = MyServiceServer(),
-)
+val rpc = LapisBtRpc.newInstance()
+rpc.registerServer<MyService>(MyServiceServer())
 
 scope.launch {
-    lapisBt.startBluetoothServer("MyService", serviceUuid)
+    val result = lapisBt.startBluetoothServer("MyService", serviceUuid)
+    if (result is LapisBt.ConnectionResult.ConnectionEstablished) {
+        result.session?.let { session -> rpc.attach(session) }
+    }
 }
 ```
 
 #### 3. Call from the Client
 
 ```kotlin
-import com.elianfabian.lapisbt_rpc.getOrCreateBluetoothClientService
+import com.elianfabian.lapisbt_rpc.getClient
+
+val rpc = LapisBtRpc.newInstance()
 
 scope.launch {
     val result = lapisBt.connectToDevice(remoteDeviceAddress, serviceUuid)
     if (result is LapisBt.ConnectionResult.ConnectionEstablished) {
-        val service = lapisBtRpc.getOrCreateBluetoothClientService<MyService>(remoteDeviceAddress)
+        val session = checkNotNull(result.session)
+        val service = rpc.attach(session).getClient<MyService>()
         val greeting = service.greet("Lapis")
         println(greeting)
         service.sensorData().collect { value ->
@@ -210,16 +212,25 @@ scope.launch {
 }
 ```
 
+Each endpoint attaches its own session. Observe `rpc.connections` to find live RPC connections by Bluetooth address. After reconnecting, attach the new session and obtain fresh client proxies from it. Use `getClientByName` to look up a client proxy already created on that connection.
+
+Use `rpc.registerServer<T>()` to expose a local implementation to current and future attached peers. Use `connection.registerServer<T>()` to expose it to one peer and override a common implementation for that service on that connection. Both methods return a registration handle. Calling `close()` on that handle unregisters the implementation.
+
+`connection.getServerByName(name)` reads a local implementation available to that peer. `connection.awaitServerByName(name)` waits for it to be registered or for the connection to close. Incoming requests have a separate registration timeout, configured through `LapisBtRpcConfig.serverServiceRegistrationTimeout`.
+
+`LapisBtRpc.newInstance(lapisBt)` starts RPC automatically for applications using the address-based API.
+
 ## Advanced Features
 
 - **Simulated Environment:** Test your Bluetooth logic using `LapisBt.newSimulatedBluetoothEnvironment()`.
-- **Custom Serialization:** Implement `LapisSerializationStrategy` to support custom types or formats like JSON/Protobuf.
+- **Custom Serialization:** Implement `LapisSerializationStrategy` to support custom types or formats like JSON/Protobuf. Override `serializerForType` to distinguish declared types such as `List<String>` and `List<Int>`. Explicit `null` values require updated peers. Non-null values keep the existing packet format.
+- **Streaming:** Return flows have a bounded receiver buffer. If a collector falls behind, its flow fails with an error and other calls remain usable.
+- **Call timeouts:** For explicit connections, `LapisBtRpc.newInstance(callTimeout = 10.seconds)` limits a suspending call or the time waiting for the next flow value.
 - **Encryption:**
   ```kotlin
-  lapisBtRpc.setEncryption(deviceAddress, LapisEncryption.aesGcm(myKey))
-  // Or use automatic ECDH key exchange:
-  lapisBtRpc.setEncryption(deviceAddress, LapisEncryption.automatic())
+  val connection = rpc.attach(session, encryption = LapisEncryption.automatic())
   ```
+  For a manual key exchange over RPC, attach without encryption, exchange keys, then use `connection.setEncryption(...)` on both endpoints. Automatic, address-based instances also support `rpc.setEncryption(address, ...)` and reuse that configuration when the device reconnects.
 
 ## Testing
 

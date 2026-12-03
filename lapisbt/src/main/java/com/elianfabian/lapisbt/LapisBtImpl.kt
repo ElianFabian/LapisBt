@@ -452,7 +452,7 @@ internal class LapisBtImpl(
 				return false
 			}
 
-			val disconnectedDevice = getRemoteDeviceInternal(deviceAddress)
+			val disconnectedDevice = getDeviceBeforeDispose(deviceAddress) ?: return true
 			logger.info(TAG) { "Device $deviceAddress disconnected locally" }
 			_events.tryEmit(
 				LapisBt.Event.OnDeviceDisconnected(
@@ -493,6 +493,17 @@ internal class LapisBtImpl(
 		checkIsNotDisposed()
 
 		return getRemoteDeviceInternal(deviceAddress)
+	}
+
+	private fun getDeviceBeforeDispose(address: BluetoothDevice.Address): BluetoothDevice? {
+		if (_isDisposed) return null
+		return try {
+			getRemoteDeviceInternal(address)
+		}
+		catch (e: IllegalStateException) {
+			if (!_isDisposed) throw e
+			null
+		}
 	}
 
 	private fun getRemoteDeviceInternal(deviceAddress: BluetoothDevice.Address): BluetoothDevice {
@@ -584,7 +595,7 @@ internal class LapisBtImpl(
 	private suspend fun sendOnSocket(
 		deviceAddress: BluetoothDevice.Address,
 		clientSocket: LapisBluetoothSocket,
-		action: suspend (OutputStream) -> Unit,
+		action: suspend (output: OutputStream) -> Unit,
 	): Boolean {
 		if (!ownsSocket(deviceAddress, clientSocket)) return false
 
@@ -602,7 +613,7 @@ internal class LapisBtImpl(
 					}
 					if (!_isDisposed) {
 						logger.info(TAG) {
-							"Device disconnected during sendData: ${getRemoteDeviceInternal(deviceAddress)}"
+							"Device disconnected during sendData: $deviceAddress"
 						}
 						_skipDisconnectionEventForDevices.add(deviceAddress)
 						if (!handleDisconnectedDevice(deviceAddress, clientSocket)) {
@@ -610,9 +621,10 @@ internal class LapisBtImpl(
 							return@withContext false
 						}
 						_scope.launch {
+							val device = getDeviceBeforeDispose(deviceAddress) ?: return@launch
 							_events.emit(
 								LapisBt.Event.OnDeviceDisconnected(
-									device = getRemoteDeviceInternal(deviceAddress),
+									device = device,
 									disconnectedLocally = _unpairingsStarted.contains(deviceAddress),
 								)
 							)
@@ -638,7 +650,7 @@ internal class LapisBtImpl(
 	private suspend fun receiveOnSocket(
 		deviceAddress: BluetoothDevice.Address,
 		clientSocket: LapisBluetoothSocket,
-		action: suspend (InputStream) -> Unit,
+		action: suspend (input: InputStream) -> Unit,
 	): Boolean {
 		if (!ownsSocket(deviceAddress, clientSocket)) return false
 
@@ -660,7 +672,7 @@ internal class LapisBtImpl(
 						return@withContext false
 					}
 					logger.info(TAG) {
-						"Device disconnected during receiveData: ${getRemoteDeviceInternal(deviceAddress)}"
+						"Device disconnected during receiveData: $deviceAddress"
 					}
 					_skipDisconnectionEventForDevices.add(deviceAddress)
 					if (!handleDisconnectedDevice(deviceAddress, clientSocket)) {
@@ -672,9 +684,10 @@ internal class LapisBtImpl(
 					}
 					_scope.launch {
 						try {
+							val device = getDeviceBeforeDispose(deviceAddress) ?: return@launch
 							_events.emit(
 								LapisBt.Event.OnDeviceDisconnected(
-									device = getRemoteDeviceInternal(deviceAddress),
+									device = device,
 									disconnectedLocally = _unpairingsStarted.contains(deviceAddress),
 								)
 							)
@@ -997,13 +1010,11 @@ internal class LapisBtImpl(
 				// even when trying to bond, and if no action is taking the dialog
 				// times out, and then this event happens.
 				// To solve it we just manually check the corresponding client socket.
-				if (!_activeSessions.value.containsKey(targetDeviceAddress)) {
-					return@collect
-				}
+				val socket = _activeSessions.value[targetDeviceAddress]?.socket ?: return@collect
 
-				val disconnectedDevice = getRemoteDeviceInternal(targetDeviceAddress)
+				val disconnectedDevice = getDeviceBeforeDispose(targetDeviceAddress) ?: return@collect
 
-				if (!handleDisconnectedDevice(targetDeviceAddress)) {
+				if (!handleDisconnectedDevice(targetDeviceAddress, socket)) {
 					return@collect
 				}
 
@@ -1466,8 +1477,8 @@ internal class LapisBtImpl(
 				serviceUuid = serviceUuid,
 				socket = socket,
 				connected = { ownsSocket(device.address, socket) },
-				send = { sendOnSocket(device.address, socket, it) },
-				receive = { receiveOnSocket(device.address, socket, it) },
+				send = { action -> sendOnSocket(device.address, socket, action) },
+				receive = { action -> receiveOnSocket(device.address, socket, action) },
 				closeConnection = { disconnectSocket(device.address, socket) },
 			)
 			registered = true
@@ -1510,7 +1521,7 @@ internal class LapisBtImpl(
 	@OptIn(ExperimentalCoroutinesApi::class)
 	private suspend fun <T> awaitSocketOperation(
 		close: () -> Unit,
-		discard: (T) -> Unit = {},
+		discard: (result: T) -> Unit = {},
 		operation: () -> T,
 	): T = suspendCancellableCoroutine { continuation ->
 		// Closing the socket unblocks Android's blocking connect or accept call.
@@ -1615,7 +1626,7 @@ internal class LapisBtImpl(
 	// TODO: add unit tests for this, now if we empty the function body the tests still pass
 	private fun updateDeviceInAllLists(
 		address: BluetoothDevice.Address,
-		transform: (BluetoothDevice) -> BluetoothDevice,
+		transform: (device: BluetoothDevice) -> BluetoothDevice,
 	) {
 		_pairedDevices.update { devices ->
 			devices.map { device -> if (device.address == address) transform(device) else device }

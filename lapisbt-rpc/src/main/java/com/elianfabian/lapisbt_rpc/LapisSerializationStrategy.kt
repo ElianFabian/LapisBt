@@ -1,6 +1,8 @@
 package com.elianfabian.lapisbt_rpc
 
 import com.elianfabian.lapisbt_rpc.serializer.LapisSerializer
+import com.elianfabian.lapisbt_rpc.util.getRawClass
+import java.lang.reflect.Type
 import kotlin.reflect.KClass
 
 /**
@@ -15,6 +17,9 @@ public interface LapisSerializationStrategy {
 	 * Returns the serializer for the given class, or null to use the default serialization.
 	 */
 	public fun serializerForClass(type: KClass<*>): LapisSerializer<*>?
+
+	/** Selects a serializer using the declared type, including type arguments such as `List<Move>`. */
+	public fun serializerForType(type: Type): LapisSerializer<*>? = serializerForClass(type.getRawClass().kotlin)
 }
 
 
@@ -27,6 +32,9 @@ internal fun LapisSerializationStrategy.withDefaultFallback(): LapisSerializatio
 			}
 			return original.serializerForClass(type)
 		}
+
+		override fun serializerForType(type: Type): LapisSerializer<*>? =
+			original.serializerForType(type) ?: serializerForClass(type.getRawClass().kotlin)
 	}
 }
 

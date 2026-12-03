@@ -78,7 +78,7 @@ public interface LapisPacketProcessor {
 internal class RpcPacketFormatException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 internal class DefaultLapisPacketProcessor(
-	private val logger: LapisLogger,
+	private val _logger: LapisLogger,
 ) : LapisPacketProcessor {
 
 	internal companion object {
@@ -131,7 +131,7 @@ internal class DefaultLapisPacketProcessor(
 	override suspend fun sendData(stream: OutputStream) = withContext(Dispatchers.IO) {
 		checkIsNotDisposed()
 
-		logger.verbose(TAG) {
+		_logger.verbose(TAG) {
 			"sendData(...)"
 		}
 
@@ -199,7 +199,7 @@ internal class DefaultLapisPacketProcessor(
 		payload: ByteArray,
 		methodMetadataAnnotations: List<Annotation>,
 	) {
-		logger.verbose(TAG) {
+		_logger.verbose(TAG) {
 			"sendPacketData(type=$type, payload=${payload.size} bytes)"
 		}
 		if (_isDisposed) {
@@ -230,7 +230,7 @@ internal class DefaultLapisPacketProcessor(
 			}
 		}
 
-		logger.verbose(TAG) {
+		_logger.verbose(TAG) {
 			"Packet payload stats - Original: ${payload.size}, Processed: ${actualPayload.size}, Encrypted: $encrypted"
 		}
 
@@ -249,7 +249,7 @@ internal class DefaultLapisPacketProcessor(
 	}
 
 	override fun dispose() {
-		logger.verbose(TAG) {
+		_logger.verbose(TAG) {
 			"dispose()"
 		}
 		if (_isDisposed) {
@@ -320,25 +320,25 @@ internal class DefaultLapisPacketProcessor(
 
 		stream.write(outputBuffer)
 
-		logger.verbose(TAG) { "Fragment transmitted successfully: $packet" }
+		_logger.verbose(TAG) { "Fragment transmitted successfully: $packet" }
 	}
 
 	private class Assembly(val header: BluetoothPacket.FirstFragment) {
 		val payload = ByteArray(header.actualPayloadSize)
-		private var written = header.payload.size
-		private var nextIndex = 0
+		private var _written = header.payload.size
+		private var _nextIndex = 0
 
 		init {
 			header.payload.copyInto(payload)
 		}
 
 		fun append(frame: DataInputStream): Boolean {
-			if (frame.readInt() != nextIndex) throw RpcPacketFormatException("Unexpected continuation index")
-			val count = minOf(FRAGMENT_PAYLOAD_CAPACITY, payload.size - written)
-			frame.readFully(payload, written, count)
-			written += count
-			nextIndex++
-			return written == payload.size
+			if (frame.readInt() != _nextIndex) throw RpcPacketFormatException("Unexpected continuation index")
+			val count = minOf(FRAGMENT_PAYLOAD_CAPACITY, payload.size - _written)
+			frame.readFully(payload, _written, count)
+			_written += count
+			_nextIndex++
+			return _written == payload.size
 		}
 	}
 

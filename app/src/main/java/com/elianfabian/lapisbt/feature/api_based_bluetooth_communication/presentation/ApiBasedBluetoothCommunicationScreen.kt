@@ -422,7 +422,7 @@ private fun RpcCategory(title: String, content: @Composable ColumnScope.() -> Un
 }
 
 @Composable
-private fun VibrationButton(onAction: (ApiBasedBluetoothCommunicationAction) -> Unit) {
+private fun VibrationButton(onAction: (action: ApiBasedBluetoothCommunicationAction) -> Unit) {
 	Button(
 		onClick = {},
 		modifier = Modifier.pointerInput(Unit) {

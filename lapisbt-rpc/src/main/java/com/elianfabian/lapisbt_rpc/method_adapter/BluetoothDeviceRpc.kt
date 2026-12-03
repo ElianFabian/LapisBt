@@ -1,7 +1,6 @@
 package com.elianfabian.lapisbt_rpc.method_adapter
 
 import com.elianfabian.LapisBtRpcConfig
-import com.elianfabian.lapisbt.LapisBt
 import com.elianfabian.lapisbt.logger.LapisLogger
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.debug
 import com.elianfabian.lapisbt.logger.LapisLogger.Companion.error
@@ -10,7 +9,6 @@ import com.elianfabian.lapisbt.logger.LapisLogger.Companion.warning
 import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.lapisbt_rpc.AutomaticEncryptionMarker
 import com.elianfabian.lapisbt_rpc.DefaultLapisPacketProcessor
-import com.elianfabian.lapisbt_rpc.LapisBtRpc
 import com.elianfabian.lapisbt_rpc.LapisEncryption
 import com.elianfabian.lapisbt_rpc.LapisInterceptor
 import com.elianfabian.lapisbt_rpc.LapisMetadataProvider
@@ -18,11 +16,11 @@ import com.elianfabian.lapisbt_rpc.LapisPacketProcessor
 import com.elianfabian.lapisbt_rpc.LapisRequestInfo
 import com.elianfabian.lapisbt_rpc.LapisRequestInfoContext
 import com.elianfabian.lapisbt_rpc.LapisSerializationStrategy
+import com.elianfabian.lapisbt_rpc.RpcMethodContract
+import com.elianfabian.lapisbt_rpc.RpcServerBinding
 import com.elianfabian.lapisbt_rpc.RpcPacketFormatException
+import com.elianfabian.lapisbt_rpc.RpcServiceContract
 import com.elianfabian.lapisbt_rpc.annotation.LapisMetadata
-import com.elianfabian.lapisbt_rpc.annotation.LapisMethod
-import com.elianfabian.lapisbt_rpc.annotation.LapisParam
-import com.elianfabian.lapisbt_rpc.annotation.LapisRpc
 import com.elianfabian.lapisbt_rpc.exception.DeviceNotConnectedException
 import com.elianfabian.lapisbt_rpc.exception.LapisEncryptionException
 import com.elianfabian.lapisbt_rpc.exception.LapisHandshakeException
@@ -39,7 +37,6 @@ import com.elianfabian.lapisbt_rpc.serializer.LapisSerializer
 import com.elianfabian.lapisbt_rpc.util.LapisKeyExchange
 import com.elianfabian.lapisbt_rpc.util.extractFirstGenericArgument
 import com.elianfabian.lapisbt_rpc.util.invokeSuspend
-import com.elianfabian.lapisbt_rpc.util.isSuspend
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -51,11 +48,9 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -67,28 +62,33 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.lang.reflect.Method
+import java.lang.reflect.ParameterizedType
+import java.lang.reflect.Type
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.cancellation.CancellationException
-import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration
 
 internal class BluetoothDeviceRpc(
-	private val deviceAddress: BluetoothDevice.Address,
-	private val config: LapisBtRpcConfig,
-	private val lapisBt: LapisBt,
-	private val lapisRpc: LapisBtRpc,
-	private val interceptor: LapisInterceptor,
-	private val packetProcessor: LapisPacketProcessor,
-	private val serializationStrategy: LapisSerializationStrategy,
-	private val metadataProvider: LapisMetadataProvider<Any?>,
-	private val logger: LapisLogger,
+	private val _deviceAddress: BluetoothDevice.Address,
+	private val _config: LapisBtRpcConfig,
+	private val _transport: BluetoothRpcTransport,
+	private val _awaitServer: suspend (serviceName: String) -> RpcServerBinding,
+	private val _interceptor: LapisInterceptor,
+	private val _packetProcessor: LapisPacketProcessor,
+	private val _serializationStrategy: LapisSerializationStrategy,
+	private val _metadataProvider: LapisMetadataProvider<Any?>,
+	private val _logger: LapisLogger,
 	initialEncryption: LapisEncryption?,
+	callTimeout: Duration = Duration.INFINITE,
+	private val _onTransportEnded: (() -> Unit)? = null,
 ) {
 	private val _scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
 	private val _disposed = AtomicBoolean()
+	private val _transportEnded = AtomicBoolean()
 	private val _isDisposed get() = _disposed.get()
 
 	private val _clientRequests = ConcurrentHashMap<Int, ClientRequest>()
@@ -99,7 +99,7 @@ internal class BluetoothDeviceRpc(
 		val arguments = mutableMapOf<Int, OutgoingFlowArgument>()
 	}
 
-	private class OutgoingFlowArgument(val name: String, val source: Flow<*>) {
+	private class OutgoingFlowArgument(val name: String, val source: Flow<*>, val elementType: Type) {
 		var job: Job? = null
 	}
 
@@ -109,45 +109,45 @@ internal class BluetoothDeviceRpc(
 	}
 
 	private inner class IncomingFlowArgument(
-		private val requestId: Int,
-		private val flowId: Int,
+		private val _requestId: Int,
+		private val _flowId: Int,
 		val name: String,
 		val serializer: LapisSerializer<*>,
 	) {
-		private val lock = Any()
-		private val subscribers = mutableSetOf<SendChannel<Any?>>()
-		private var collection: Job? = null
-		private var cancellation: Job? = null
-		private var closed = false
-		private var disposed = false
-		private var failure: Throwable? = null
+		private val _lock = Any()
+		private val _subscribers = mutableSetOf<SendChannel<Any?>>()
+		private var _collection: Job? = null
+		private var _cancellation: Job? = null
+		private var _closed = false
+		private var _disposed = false
+		private var _failure: Throwable? = null
 
 		val values: Flow<Any?> = callbackFlow {
 			val channel = this@callbackFlow
-			val sending = synchronized(lock) {
-				if (closed) {
-					channel.close(failure)
+			val sending = synchronized(_lock) {
+				if (_closed) {
+					channel.close(_failure)
 					return@callbackFlow
 				}
-				subscribers.add(channel)
-				collection ?: _scope.launch(start = CoroutineStart.LAZY) {
+				_subscribers.add(channel)
+				_collection ?: _scope.launch(start = CoroutineStart.LAZY) {
 					try {
-						interceptor.interceptOutgoingFlowParameterCollection(deviceAddress, requestId, flowId, name)
+						_interceptor.interceptOutgoingFlowParameterCollection(_deviceAddress, _requestId, _flowId, name)
 						currentCoroutineContext().ensureActive()
-						sendPacket(LapisRpcPacket.FlowParameter.Collection(requestId, flowId, name))
+						sendPacket(LapisRpcPacket.FlowParameter.Collection(_requestId, _flowId, name))
 					}
 					catch (e: Throwable) {
 						finish(e)
 					}
-				}.also { collection = it }
+				}.also { job -> _collection = job }
 			}
 			sending.start()
 			awaitClose {
-				val last = synchronized(lock) {
-					subscribers.remove(channel)
-					if (!closed && subscribers.isEmpty()) {
-						closed = true
-						collection = null
+				val last = synchronized(_lock) {
+					_subscribers.remove(channel)
+					if (!_closed && _subscribers.isEmpty()) {
+						_closed = true
+						_collection = null
 						true
 					}
 					else false
@@ -157,8 +157,8 @@ internal class BluetoothDeviceRpc(
 		}
 
 		fun emit(value: Any?) {
-			val overflow = synchronized(lock) {
-				subscribers.any {
+			val overflow = synchronized(_lock) {
+				_subscribers.any {
 					val result = it.trySend(value)
 					result.isFailure && !result.isClosed
 				}
@@ -171,13 +171,13 @@ internal class BluetoothDeviceRpc(
 		}
 
 		fun finish(cause: Throwable? = null): Job? {
-			val (sending, channels) = synchronized(lock) {
-				if (closed) return null
-				closed = true
-				failure = cause
-				val sending = collection
-				collection = null
-				sending to subscribers.toList().also { subscribers.clear() }
+			val (sending, channels) = synchronized(_lock) {
+				if (_closed) return null
+				_closed = true
+				_failure = cause
+				val sending = _collection
+				_collection = null
+				sending to _subscribers.toList().also { _subscribers.clear() }
 			}
 			sending?.cancel()
 			channels.forEach { it.close(cause) }
@@ -185,9 +185,9 @@ internal class BluetoothDeviceRpc(
 		}
 
 		fun dispose(cause: Throwable) {
-			val notification = synchronized(lock) {
-				disposed = true
-				cancellation.also { cancellation = null }
+			val notification = synchronized(_lock) {
+				_disposed = true
+				_cancellation.also { _cancellation = null }
 			}
 			notification?.cancel()
 			finish(cause)
@@ -198,19 +198,19 @@ internal class BluetoothDeviceRpc(
 			val notification = _scope.launch(start = CoroutineStart.LAZY) {
 				try {
 					sending.join()
-					interceptor.interceptOutgoingFlowParameterCancellation(deviceAddress, requestId, flowId, name)
+					_interceptor.interceptOutgoingFlowParameterCancellation(_deviceAddress, _requestId, _flowId, name)
 					currentCoroutineContext().ensureActive()
-					sendPacket(LapisRpcPacket.FlowParameter.Cancellation(requestId, flowId, name))
+					sendPacket(LapisRpcPacket.FlowParameter.Cancellation(_requestId, _flowId, name))
 				}
 				catch (e: CancellationException) {
 					throw e
 				}
 				catch (e: Exception) {
-					logger.error(TAG, e) { "Failed to cancel flow argument '$name' on request $requestId" }
+					_logger.error(TAG, e) { "Failed to cancel flow argument '$name' on request $_requestId" }
 				}
 			}
-			synchronized(lock) {
-				if (disposed) notification.cancel() else cancellation = notification
+			synchronized(_lock) {
+				if (_disposed) notification.cancel() else _cancellation = notification
 			}
 			notification.start()
 		}
@@ -229,77 +229,33 @@ internal class BluetoothDeviceRpc(
 
 	private val _returnTypeAdapters = listOf(
 		SuspendMethodAdapter(
-			bluetoothDeviceRpc = this,
-			logger = logger,
+			_bluetoothDeviceRpc = this,
+			_logger = _logger,
+			_callTimeout = callTimeout,
 		),
 		FlowMethodAdapter(
-			bluetoothDeviceRpc = this,
-			logger = logger,
+			_bluetoothDeviceRpc = this,
+			_logger = _logger,
+			_callTimeout = callTimeout,
 		)
 	)
 
 
 	init {
 		if (initialEncryption != null) setEncryption(initialEncryption)
-		logger.debug(TAG) {
-			"$deviceAddress: Starting..."
+		_logger.debug(TAG) {
+			"$_deviceAddress: Starting..."
 		}
-		_scope.launch {
-			while (isActive && !_isDisposed) {
-				try {
-					lapisBt.sendData(deviceAddress) { stream ->
-						packetProcessor.sendData(stream)
-					}
-
-					logger.debug(TAG) {
-						"$deviceAddress: sendData failed - device is not connected. Waiting for connection..."
-					}
-					if (lapisBt.getRemoteDevice(deviceAddress).connectionState != BluetoothDevice.ConnectionState.Connected) {
-						lapisBt.events.first { it is LapisBt.Event.OnDeviceConnected && it.device.address == deviceAddress }
-					}
-					else {
-						// small delay to avoid a busy loop
-						delay(100.milliseconds)
-					}
-				}
-				catch (e: IllegalStateException) {
-					if (_isDisposed) break
-					throw e
-				}
-			}
-		}
-		_scope.launch {
-			while (isActive && !_isDisposed) {
-				try {
-					lapisBt.receiveData(deviceAddress) { stream ->
-						packetProcessor.receiveData(stream)
-					}
-
-					logger.debug(TAG) {
-						"$deviceAddress: receiveData failed - device is not connected. Waiting for connection..."
-					}
-					if (lapisBt.getRemoteDevice(deviceAddress).connectionState != BluetoothDevice.ConnectionState.Connected) {
-						lapisBt.events.first { it is LapisBt.Event.OnDeviceConnected && it.device.address == deviceAddress }
-					}
-					else {
-						// small delay to avoid a busy loop
-						delay(100.milliseconds)
-					}
-				}
-				catch (e: IllegalStateException) {
-					if (_isDisposed) break
-					throw e
-				}
-			}
-		}
+		launchTransportPump { _transport.send(_packetProcessor::sendData) }
+		launchTransportPump { _transport.receive(_packetProcessor::receiveData) }
 		_scope.launch {
 			try {
-				for (completePacket in packetProcessor.remoteCompletePackets) {
-					logger.verbose(TAG) {
-						"$deviceAddress: Received complete packet with id ${completePacket.packetId}, type: ${completePacket.type}"
+				for (completePacket in _packetProcessor.remoteCompletePackets) {
+					_logger.verbose(TAG) {
+						"$_deviceAddress: Received complete packet with id ${completePacket.packetId}, type: ${completePacket.type}"
 					}
 					ensureActive()
-					if (_handshake != null && packetProcessor.encryption == null && completePacket.type != CompleteBluetoothPacket.Type.Handshake) {
+					if (_handshake != null && _packetProcessor.encryption == null && completePacket.type != CompleteBluetoothPacket.Type.Handshake) {
 						throw LapisEncryptionException("Received application data before the encryption handshake completed")
 					}
 					val packet = try {
@@ -316,14 +272,41 @@ internal class BluetoothDeviceRpc(
 				ensureActive()
 				if (_isDisposed) return@launch
 				val lastRequestId = _serverRequests.keys.lastOrNull()
-				logger.error(TAG, e) {
+				_logger.error(TAG, e) {
 					"Error in remoteCompletePackets loop($isActive): $lastRequestId"
 				}
 				internalAllRequestsFailed(e)
-				if (!_isDisposed) {
-					lapisBt.disconnectFromDevice(deviceAddress)
+				if (!_isDisposed) endTransport()
+			}
+		}
+	}
+
+	private fun launchTransportPump(pump: suspend () -> Unit) {
+		_scope.launch {
+			try {
+				while (isActive && !_isDisposed) {
+					pump()
+					val legacy = _transport as? AddressRpcTransport ?: break
+					legacy.awaitRetry()
 				}
 			}
+			catch (e: Exception) {
+				ensureActive()
+				if (_isDisposed) return@launch
+				if (_onTransportEnded == null) throw e
+				_logger.error(TAG, e) { "$_deviceAddress: RPC session I/O stopped" }
+			}
+			if (_onTransportEnded != null && isActive && !_isDisposed) endTransport()
+		}
+	}
+
+	private suspend fun endTransport() {
+		if (!_transportEnded.compareAndSet(false, true)) return
+		try {
+			_transport.disconnect()
+		}
+		finally {
+			_onTransportEnded?.invoke()
 		}
 	}
 
@@ -335,8 +318,8 @@ internal class BluetoothDeviceRpc(
 	}
 
 	private suspend fun processPacket(packet: LapisRpcPacket) {
-		logger.debug(TAG) {
-			"processPacket($deviceAddress): $packet"
+		_logger.debug(TAG) {
+			"processPacket($_deviceAddress): $packet"
 		}
 		when (packet) {
 			is LapisRpcPacket.Request -> launchServerRequest(packet)
@@ -360,7 +343,7 @@ internal class BluetoothDeviceRpc(
 				processRequest(packet, serverRequest)
 			}
 			catch (e: IOException) {
-				logger.error(TAG, e) { "Invalid data for RPC request ${packet.requestId}" }
+				_logger.error(TAG, e) { "Invalid data for RPC request ${packet.requestId}" }
 				sendErrorMessage(packet.requestId, "Invalid RPC request data")
 			}
 		}
@@ -380,33 +363,33 @@ internal class BluetoothDeviceRpc(
 
 	fun functionCall(
 		proxy: Any,
-		serviceInterface: Class<*>,
+		contract: RpcServiceContract,
 		method: Method,
 		args: Array<out Any?>?,
 	): Any {
-		logger.debug(TAG) {
-			"$deviceAddress: Proxy function call: ${method.name}(...)"
+		_logger.debug(TAG) {
+			"$_deviceAddress: Proxy function call: ${method.name}(...)"
 		}
 
 		if (method.declaringClass == Any::class.java) {
 			return when (method.name) {
-				"toString" -> "${serviceInterface::class.simpleName}+Proxy[$deviceAddress]@${System.identityHashCode(proxy)}"
+				"toString" -> "${contract.serviceClass::class.simpleName}+Proxy[$_deviceAddress]@${System.identityHashCode(proxy)}"
 				"hashCode" -> System.identityHashCode(proxy)
 				"equals" -> proxy === args?.get(0)
 				else -> method.invoke(this, *args.orEmpty())
 			}
 		}
 
-		if (_isDisposed || lapisBt.getRemoteDevice(deviceAddress).connectionState != BluetoothDevice.ConnectionState.Connected) {
+		if (_isDisposed || !_transport.isConnected) {
 			// TODO: Maybe we could add a configuration so we can choose to whether suspend or throw an exception
-			throw DeviceNotConnectedException(deviceAddress)
+			throw DeviceNotConnectedException(_deviceAddress)
 		}
 
 		val adapter = getMethodAdapter(method)
 
 		val result = adapter.functionCall(
-			serviceInterface = serviceInterface,
-			method = method,
+			serviceName = contract.serviceName,
+			contract = contract.methodFor(method),
 			args = args,
 		)
 
@@ -432,43 +415,24 @@ internal class BluetoothDeviceRpc(
 
 	suspend fun sendRequest(
 		requestId: Int,
-		serviceInterface: Class<*>,
-		method: Method,
+		serviceName: String,
+		contract: RpcMethodContract,
 		args: Array<out Any?>?,
 	) {
-		val serviceAnnotation = serviceInterface.getAnnotation(LapisRpc::class.java) ?: error("Service interface ${serviceInterface.name} is missing ${LapisRpc::class.simpleName} annotation")
-		val serviceName = serviceAnnotation.name
+		val methodName = contract.name
+		val argumentsByName = contract.parameterNames.zip(args.orEmpty().asList()).toMap()
+		val typesByName = contract.parameterNames.zip(contract.parameterTypes).toMap()
 
-		val methodAnnotation = method.getAnnotation(LapisMethod::class.java) ?: error("Method ${method.name} is missing ${LapisMethod::class.simpleName} annotation")
-		val methodName = methodAnnotation.name
-
-		val valueArgs = args.orEmpty().toList()
-
-		// We have to remove the continuation parameter for suspend functions
-		val methodParameterAnnotations = if (method.isSuspend()) {
-			method.parameterAnnotations.dropLast(1)
-		}
-		else {
-			method.parameterAnnotations.toList()
-		}
-
-		val parametersNames = methodParameterAnnotations.map { annotations ->
-			val paramAnnotation = annotations.filterIsInstance<LapisParam>().firstOrNull() ?: error("All parameters of method ${method.name} must have ${LapisParam::class.simpleName} annotation")
-			paramAnnotation.name
-		}
-
-		val argumentsByName = parametersNames.zip(valueArgs).toMap()
-
-		val metadata = metadataProvider.createMetadataForOutgoingRequest(
-			deviceAddress = deviceAddress,
+		val metadata = _metadataProvider.createMetadataForOutgoingRequest(
+			deviceAddress = _deviceAddress,
 			requestId = requestId,
 			serviceName = serviceName,
 			methodName = methodName,
 			arguments = argumentsByName,
 		)
 
-		logger.debug(TAG) {
-			"$deviceAddress: Preparing to send RPC request: $serviceName.$methodName(${argumentsByName.keys.joinToString()})"
+		_logger.debug(TAG) {
+			"$_deviceAddress: Preparing to send RPC request: $serviceName.$methodName(${argumentsByName.keys.joinToString()})"
 		}
 
 		val flowArguments = mutableMapOf<Int, OutgoingFlowArgument>()
@@ -477,9 +441,10 @@ internal class BluetoothDeviceRpc(
 			serviceName = serviceName,
 			methodName = methodName,
 			rawArguments = argumentsByName.mapValues { (parameterName, value) ->
+				val declaredType = typesByName.getValue(parameterName)
 				if (value is Flow<*>) {
 					val flowId = generateId()
-					flowArguments[flowId] = OutgoingFlowArgument(parameterName, value)
+					flowArguments[flowId] = OutgoingFlowArgument(parameterName, value, declaredType.extractFirstGenericArgument())
 
 					val byteArrayOutputStream = ByteArrayOutputStream()
 					val dataStream = DataOutputStream(byteArrayOutputStream)
@@ -487,22 +452,17 @@ internal class BluetoothDeviceRpc(
 					byteArrayOutputStream.toByteArray()
 				}
 				else {
-					val byteArrayOutputStream = ByteArrayOutputStream()
-
-					@Suppress("UNCHECKED_CAST")
-					val serializer = serializationStrategy.serializerForClass(value?.let { it::class } ?: Nothing::class) as? LapisSerializer<Any?> ?: error("No serializer registered for type: ${value?.let { it::class.qualifiedName } ?: "null"}")
-					serializer.serialize(byteArrayOutputStream, value)
-					byteArrayOutputStream.toByteArray()
+					serializeValue(value, declaredType)
 				}
 			},
-			rawMetadata = metadataProvider.serializeMetadata(metadata),
+			rawMetadata = _metadataProvider.serializeMetadata(metadata),
 		)
 
 		// TODO: we should rethink it to see if it actually makes sense
-		val methodMetadataAnnotations = method.annotations.filter { it.javaClass.getAnnotation(LapisMetadata::class.java) != null }
+		val methodMetadataAnnotations = contract.method.annotations.filter { annotation -> annotation.javaClass.getAnnotation(LapisMetadata::class.java) != null }
 
 
-		logger.verbose(TAG) {
+		_logger.verbose(TAG) {
 			"Sending request with id ${request.requestId}, service: ${request.serviceName}, method: ${request.methodName}, arguments: ${request.rawArguments.keys.joinToString()}"
 		}
 
@@ -514,7 +474,7 @@ internal class BluetoothDeviceRpc(
 			metadata = metadata,
 		)
 
-		interceptor.interceptOutgoingRequest(deviceAddress = deviceAddress, request = interceptedRequest)
+		_interceptor.interceptOutgoingRequest(deviceAddress = _deviceAddress, request = interceptedRequest)
 
 		currentCoroutineContext().ensureActive()
 		val clientRequest = _clientRequests[requestId] ?: throw CancellationException("RPC request ended before sending")
@@ -524,7 +484,7 @@ internal class BluetoothDeviceRpc(
 		}
 		sendPacket(request, methodMetadataAnnotations)
 
-		logger.verbose(TAG) {
+		_logger.verbose(TAG) {
 			"Finished sending request with id ${request.requestId}"
 		}
 	}
@@ -532,29 +492,24 @@ internal class BluetoothDeviceRpc(
 	suspend fun sendResult(
 		requestId: Int,
 		result: Any?,
+		declaredType: Type,
 	) {
-		@Suppress("UNCHECKED_CAST")
-		val serializer = serializationStrategy.serializerForClass(if (result == null) Nothing::class else result::class) as? LapisSerializer<Any?> ?: error("No serializer registered for return type: ${result?.let { it::class.qualifiedName } ?: "null"}")
-		val byteArrayOutputStream = ByteArrayOutputStream()
-		serializer.serialize(byteArrayOutputStream, result)
-		val serializedResult = byteArrayOutputStream.toByteArray()
-
 		val response = LapisRpcPacket.Response(
 			requestId = requestId,
-			rawData = serializedResult,
+			rawData = serializeValue(result, declaredType),
 		)
 
 		val interceptedResponse = LapisResponse(
 			requestId = requestId,
 			data = result,
 		)
-		interceptor.interceptOutgoingResponse(deviceAddress = deviceAddress, response = interceptedResponse)
+		_interceptor.interceptOutgoingResponse(deviceAddress = _deviceAddress, response = interceptedResponse)
 
 		sendPacket(response)
 	}
 
 	suspend fun sendEnd(requestId: Int) {
-		interceptor.interceptOutgoingMethodExecutionEnd(deviceAddress = deviceAddress, requestId = requestId)
+		_interceptor.interceptOutgoingMethodExecutionEnd(deviceAddress = _deviceAddress, requestId = requestId)
 		sendPacket(LapisRpcPacket.Completion(requestId))
 	}
 
@@ -562,10 +517,10 @@ internal class BluetoothDeviceRpc(
 		requestId: Int,
 		message: String,
 	) {
-		logger.debug(TAG) {
-			"$deviceAddress: Sending error response for request $requestId: $message"
+		_logger.debug(TAG) {
+			"$_deviceAddress: Sending error response for request $requestId: $message"
 		}
-		interceptor.interceptOutgoingErrorMessage(deviceAddress = deviceAddress, requestId = requestId, message = message)
+		_interceptor.interceptOutgoingErrorMessage(deviceAddress = _deviceAddress, requestId = requestId, message = message)
 		sendPacket(LapisRpcPacket.ErrorResponse(requestId, message))
 	}
 
@@ -574,14 +529,14 @@ internal class BluetoothDeviceRpc(
 		_scope.launch {
 			try {
 				sending?.join()
-				interceptor.interceptOutgoingCancellation(deviceAddress = deviceAddress, requestId = requestId)
+				_interceptor.interceptOutgoingCancellation(deviceAddress = _deviceAddress, requestId = requestId)
 				sendPacket(LapisRpcPacket.Cancellation(requestId))
 			}
 			catch (e: CancellationException) {
 				throw e
 			}
 			catch (e: Exception) {
-				logger.error(TAG, e) { "Failed to send cancellation for $requestId" }
+				_logger.error(TAG, e) { "Failed to send cancellation for $requestId" }
 			}
 		}
 	}
@@ -591,17 +546,17 @@ internal class BluetoothDeviceRpc(
 			val previous = _handshake
 			if (encryption is AutomaticEncryptionMarker) {
 				val handshake = Handshake(encryption)
-				(packetProcessor as? DefaultLapisPacketProcessor)?.awaitNegotiatedEncryption = {
-					withTimeoutOrNull(config.handshakeTimeout) { handshake.ready.await() }
+				(_packetProcessor as? DefaultLapisPacketProcessor)?.awaitNegotiatedEncryption = {
+					withTimeoutOrNull(_config.handshakeTimeout) { handshake.ready.await() }
 						?: throw LapisEncryptionException("Received encrypted data without negotiating a session key")
 				}
-				packetProcessor.encryption = null
+				_packetProcessor.encryption = null
 				_handshake = handshake
 			}
 			else {
-				packetProcessor.encryption = encryption
+				_packetProcessor.encryption = encryption
 				_handshake = null
-				(packetProcessor as? DefaultLapisPacketProcessor)?.awaitNegotiatedEncryption = null
+				(_packetProcessor as? DefaultLapisPacketProcessor)?.awaitNegotiatedEncryption = null
 			}
 			if (previous != null) failHandshake(previous, LapisHandshakeException("Encryption settings changed"))
 		}
@@ -612,7 +567,7 @@ internal class BluetoothDeviceRpc(
 		if (!handshake.ready.isCompleted && handshake.started.compareAndSet(false, true)) {
 			_scope.launch {
 				try {
-					withTimeout(config.handshakeTimeout) {
+					withTimeout(_config.handshakeTimeout) {
 						sendHandshake(handshake)
 						handshake.ready.await()
 					}
@@ -669,12 +624,12 @@ internal class BluetoothDeviceRpc(
 			handshake.sent.await()
 			synchronized(_handshakeLock) {
 				if (_handshake !== handshake || handshake.ready.isCompleted) return
-				packetProcessor.encryption = encryption
+				_packetProcessor.encryption = encryption
 				handshake.ready.complete(encryption)
 			}
 			_scope.launch {
-				interceptor.interceptHandshakeSuccess(
-					deviceAddress = deviceAddress,
+				_interceptor.interceptHandshakeSuccess(
+					deviceAddress = _deviceAddress,
 					remotePublicKeyBytes = packet.publicKey,
 					sharedSecret = sharedSecret,
 					sessionKey = encryption.sessionKey,
@@ -685,86 +640,55 @@ internal class BluetoothDeviceRpc(
 			throw e
 		}
 		catch (e: Exception) {
-			logger.error(TAG, e) { "Error processing handshake" }
+			_logger.error(TAG, e) { "Error processing handshake" }
 			failHandshake(handshake, e)
 		}
 	}
 
 
 	private suspend fun processRequest(rawRequest: LapisRpcPacket.Request, serverRequest: ServerRequest) {
-		val serverImplementation = withTimeoutOrNull(config.serverServiceRegistrationTimeout) {
-			lapisRpc.awaitBluetoothServerServiceByName(
-				deviceAddress = deviceAddress,
-				serviceName = rawRequest.serviceName,
-			)
+		val server = withTimeoutOrNull(_config.serverServiceRegistrationTimeout) {
+			_awaitServer(rawRequest.serviceName)
 		}
 
-		if (serverImplementation == null) {
-			val message = "No server implementation found for service: ${rawRequest.serviceName} in device $deviceAddress after ${config.serverServiceRegistrationTimeout}"
+		if (server == null) {
+			val message = "No server implementation found for service: ${rawRequest.serviceName} in device $_deviceAddress after ${_config.serverServiceRegistrationTimeout}"
 			sendErrorMessage(requestId = rawRequest.requestId, message = message)
 			return
 		}
 
-		logger.verbose(TAG) {
+		val serverImplementation = server.implementation
+		_logger.verbose(TAG) {
 			"Found server implementation for service ${rawRequest.serviceName}: ${serverImplementation::class.qualifiedName}, impl: $serverImplementation"
 		}
 
-		val serviceInterface = serverImplementation::class.java.interfaces.firstOrNull { inter ->
-			inter.getAnnotation(LapisRpc::class.java)?.name == rawRequest.serviceName
-		} ?: run {
-			val message = "No interface found for service: ${rawRequest.serviceName}"
-			return withContext(Dispatchers.IO) {
-				logger.verbose(TAG) {
-					"Sending error response for request id ${rawRequest.requestId}, message: $message"
-				}
-				this@BluetoothDeviceRpc.sendPacket(LapisRpcPacket.ErrorResponse(requestId = rawRequest.requestId, message = message))
-				logger.verbose(TAG) {
-					"Finished sending error response with id ${rawRequest.requestId}"
-				}
-			}
-		}
-
-		// TODO: we could create a map for fast method lookup
-		val method = serviceInterface.methods.firstOrNull { method ->
-			val annotation = method.getAnnotation(LapisMethod::class.java)
-			logger.verbose(TAG) {
-				"Checking method ${method.name} with annotation ${annotation?.name} against request method name ${rawRequest.methodName}"
-			}
-			annotation?.name == rawRequest.methodName
-		} ?: run {
+		val contract = server.contract.methods[rawRequest.methodName] ?: run {
 			val message = "No method found with name ${rawRequest.methodName} in service ${rawRequest.serviceName}"
 			return withContext(Dispatchers.IO) {
-				logger.verbose(TAG) {
+				_logger.verbose(TAG) {
 					"Sending error response for request id ${rawRequest.requestId}, message: $message"
 				}
 				this@BluetoothDeviceRpc.sendPacket(LapisRpcPacket.ErrorResponse(requestId = rawRequest.requestId, message = message))
-				logger.verbose(TAG) {
+				_logger.verbose(TAG) {
 					"Finished sending error response with id ${rawRequest.requestId}"
 				}
 			}
 		}
-
-		// We have to remove the last continuation parameter in suspend functions
-		val methodParameterAnnotations = if (method.isSuspend()) {
-			method.parameterAnnotations.dropLast(1)
-		}
-		else {
-			method.parameterAnnotations.toList()
-		}
-		val parametersNames = methodParameterAnnotations.map { annotations ->
-			val paramAnnotation = annotations.filterIsInstance<LapisParam>().firstOrNull() ?: error("All parameters of method ${method.name} must have ${LapisParam::class.simpleName} annotation")
-			paramAnnotation.name
-		}
+		val method = contract.method
+		val parameterNames = contract.parameterNames
 
 		val missingParameters = mutableListOf<String>()
-		logger.verbose(TAG) {
-			"processRequest.parameterNames: $parametersNames | ${rawRequest.rawArguments.map { it.key to it.value.contentToString() }.toMap()}"
+		_logger.verbose(TAG) {
+			"processRequest.parameterNames: $parameterNames | ${rawRequest.rawArguments.mapValues { (_, bytes) -> bytes.contentToString() }}"
 		}
-		val orderedArgsByName = parametersNames.mapIndexedNotNull { index, name ->
+		val orderedArgsByName = parameterNames.mapIndexedNotNull { index, name ->
 			val valueBytes = rawRequest.rawArguments[name]
-			if (valueBytes == null) {
+			if (name !in rawRequest.rawArguments) {
 				missingParameters.add(name)
 				return@mapIndexedNotNull null
+			}
+			if (valueBytes == null) {
+				return@mapIndexedNotNull name to null
 			}
 
 			val valueType = method.parameterTypes[index].kotlin
@@ -774,12 +698,12 @@ internal class BluetoothDeviceRpc(
 					dataStream.readInt()
 				}
 
-				logger.debug(TAG) {
-					"$deviceAddress: Creating incoming Flow for parameter '$name' (ID: $flowId)"
+				_logger.debug(TAG) {
+					"$_deviceAddress: Creating incoming Flow for parameter '$name' (ID: $flowId)"
 				}
 
-				val type = method.genericParameterTypes[index].extractFirstGenericArgument().kotlin
-				val serializer = serializationStrategy.serializerForClass(type)
+				val type = contract.parameterTypes[index].extractFirstGenericArgument()
+				val serializer = _serializationStrategy.serializerForType(type)
 					?: throw IOException("No serializer for flow argument '$name' with element type $type")
 				val incoming = IncomingFlowArgument(rawRequest.requestId, flowId, name, serializer)
 				if (serverRequest.arguments.putIfAbsent(flowId, incoming) != null) {
@@ -788,13 +712,15 @@ internal class BluetoothDeviceRpc(
 				name to incoming.values
 			}
 			else {
-				val serializer = serializationStrategy.serializerForClass(valueType)
-				logger.debug(TAG) {
+				val type = contract.parameterTypes[index]
+				val serializer = _serializationStrategy.serializerForType(type)
+					?: throw IOException("No serializer for RPC parameter '$name' of type $type")
+				_logger.debug(TAG) {
 					"processRequest.valueType: $valueType, $serializer, name: $name"
 				}
 				val valueStream = ByteArrayInputStream(valueBytes)
 
-				name to serializer?.deserialize(valueStream)
+				name to serializer.deserialize(valueStream)
 			}
 		}.toMap()
 
@@ -802,31 +728,31 @@ internal class BluetoothDeviceRpc(
 			val message = "Missing parameters from request ${rawRequest.requestId} for service ${rawRequest.serviceName}, and method ${rawRequest.methodName}: $missingParameters"
 
 			withContext(Dispatchers.IO) {
-				logger.verbose(TAG) {
+				_logger.verbose(TAG) {
 					"Sending error response for request id ${rawRequest.requestId}, message: $message"
 				}
-				interceptor.interceptOutgoingErrorMessage(deviceAddress = deviceAddress, requestId = rawRequest.requestId, message = message)
+				_interceptor.interceptOutgoingErrorMessage(deviceAddress = _deviceAddress, requestId = rawRequest.requestId, message = message)
 				sendPacket(LapisRpcPacket.ErrorResponse(requestId = rawRequest.requestId, message = message))
-				logger.verbose(TAG) {
+				_logger.verbose(TAG) {
 					"Finished sending error response with id ${rawRequest.requestId}"
 				}
 			}
 
-			logger.warning(TAG) {
+			_logger.warning(TAG) {
 				message
 			}
 			return
 		}
 
 		rawRequest.rawArguments.keys.forEach { clientParameterName ->
-			if (clientParameterName !in parametersNames) {
-				logger.warning(TAG) {
+			if (clientParameterName !in parameterNames) {
+				_logger.warning(TAG) {
 					"Client parameter '$clientParameterName' not defined in server method '${method.name}' with service name '${rawRequest.serviceName}'"
 				}
 			}
 		}
 
-		val metadata = metadataProvider.deserializeMetadata(rawRequest.rawMetadata)
+		val metadata = _metadataProvider.deserializeMetadata(rawRequest.rawMetadata)
 
 		val request = LapisRequest(
 			requestId = rawRequest.requestId,
@@ -836,7 +762,7 @@ internal class BluetoothDeviceRpc(
 			metadata = metadata,
 		)
 
-		logger.verbose(TAG) {
+		_logger.verbose(TAG) {
 			"processRequest: $request"
 		}
 
@@ -844,15 +770,17 @@ internal class BluetoothDeviceRpc(
 
 		try {
 			val requestInfo = LapisRequestInfo(
-				deviceAddress = deviceAddress,
+				deviceAddress = _deviceAddress,
 				request = request,
 			)
 			withContext(LapisRequestInfoContext(requestInfo)) {
-				interceptor.interceptIncomingRequest(deviceAddress = deviceAddress, request = request)
+				_interceptor.interceptIncomingRequest(deviceAddress = _deviceAddress, request = request)
 
 				adapter.onReceiveRequest(
 					request = request,
 					server = object : LapisServerService {
+						override val resultType: Type = adapter.getOutputType(method)
+
 						override fun invokeMethod(): Any? {
 							return method.invoke(serverImplementation, *orderedArgsByName.values.toTypedArray())
 						}
@@ -865,31 +793,31 @@ internal class BluetoothDeviceRpc(
 			}
 		}
 		catch (e: CancellationException) {
-			logger.debug(TAG) {
-				"$deviceAddress: RPC request ${request.requestId} was cancelled: ${e.message}"
+			_logger.debug(TAG) {
+				"$_deviceAddress: RPC request ${request.requestId} was cancelled: ${e.message}"
 			}
 			throw e
 		}
 		catch (e: Throwable) {
-			logger.debug(TAG) {
-				"$deviceAddress: Unexpected error processing RPC request ${request.requestId}: ${e.message}"
+			_logger.debug(TAG) {
+				"$_deviceAddress: Unexpected error processing RPC request ${request.requestId}: ${e.message}"
 			}
 			val message = e.stackTraceToString()
 			withContext(Dispatchers.IO) {
-				logger.verbose(TAG) {
+				_logger.verbose(TAG) {
 					"Sending error response for request id ${rawRequest.requestId}, message: $message"
 				}
-				interceptor.interceptOutgoingErrorMessage(deviceAddress = deviceAddress, requestId = rawRequest.requestId, message = message)
+				_interceptor.interceptOutgoingErrorMessage(deviceAddress = _deviceAddress, requestId = rawRequest.requestId, message = message)
 				sendPacket(LapisRpcPacket.ErrorResponse(requestId = rawRequest.requestId, message = message))
-				logger.verbose(TAG) {
+				_logger.verbose(TAG) {
 					"Finished sending error response with id ${rawRequest.requestId}"
 				}
 			}
 			return
 		}
 		finally {
-			logger.debug(TAG) {
-				"$deviceAddress: Finished processing RPC request ${request.requestId}"
+			_logger.debug(TAG) {
+				"$_deviceAddress: Finished processing RPC request ${request.requestId}"
 			}
 		}
 	}
@@ -899,15 +827,17 @@ internal class BluetoothDeviceRpc(
 
 		val adapter = getMethodAdapter(method)
 
-		logger.verbose(TAG) {
+		_logger.verbose(TAG) {
 			"Found pending method for response with id ${response.requestId}: ${method.name}, return type: ${method.returnType}, return type kotlin: ${method.returnType.kotlin}, generic return type: ${method.genericReturnType}"
 		}
 
 		val deserializedResult = try {
-			val outputType = adapter.getOutputType(method)
-			val serializer = serializationStrategy.serializerForClass(outputType)
-				?: error("No serializer found for return type: $outputType")
-			serializer.deserialize(ByteArrayInputStream(response.rawData))
+			response.rawData?.let { bytes ->
+				val outputType = adapter.getOutputType(method)
+				val serializer = _serializationStrategy.serializerForType(outputType)
+					?: error("No serializer found for return type: $outputType")
+				serializer.deserialize(ByteArrayInputStream(bytes))
+			}
 		}
 		catch (e: Exception) {
 			currentCoroutineContext().ensureActive()
@@ -929,19 +859,19 @@ internal class BluetoothDeviceRpc(
 			result = deserializedResult,
 		)
 
-		interceptor.interceptIncomingResponse(deviceAddress = deviceAddress, response = lapisResponse)
+		_interceptor.interceptIncomingResponse(deviceAddress = _deviceAddress, response = lapisResponse)
 	}
 
 	private suspend fun processErrorResponse(errorResponse: LapisRpcPacket.ErrorResponse) {
 		val method = removeClientRequest(errorResponse.requestId)?.method ?: return
-		logger.verbose(TAG) {
+		_logger.verbose(TAG) {
 			"Found pending method for error response with id ${errorResponse.requestId}: ${method.name}, return type: ${method.returnType}, return type kotlin: ${method.returnType.kotlin}, generic return type: ${method.genericReturnType}"
 		}
 
 		val adapter = getMethodAdapter(method)
 
-		interceptor.interceptIncomingErrorMessage(
-			deviceAddress = deviceAddress,
+		_interceptor.interceptIncomingErrorMessage(
+			deviceAddress = _deviceAddress,
 			requestId = errorResponse.requestId,
 			message = errorResponse.message,
 		)
@@ -955,8 +885,8 @@ internal class BluetoothDeviceRpc(
 	private suspend fun processCancellation(cancellation: LapisRpcPacket.Cancellation) {
 		val job = _serverRequests[cancellation.requestId]?.job ?: return
 
-		interceptor.interceptIncomingCancellation(deviceAddress = deviceAddress, requestId = cancellation.requestId)
-		job.cancel(RemoteCancellationException("Remote cancellation from device with address '$deviceAddress'"))
+		_interceptor.interceptIncomingCancellation(deviceAddress = _deviceAddress, requestId = cancellation.requestId)
+		job.cancel(RemoteCancellationException("Remote cancellation from device with address '$_deviceAddress'"))
 	}
 
 	private suspend fun processMethodExecutionEnd(completion: LapisRpcPacket.Completion) {
@@ -965,7 +895,7 @@ internal class BluetoothDeviceRpc(
 
 		val adapter = getMethodAdapter(method)
 
-		interceptor.interceptIncomingMethodExecutionEnd(deviceAddress = deviceAddress, requestId = completion.requestId)
+		_interceptor.interceptIncomingMethodExecutionEnd(deviceAddress = _deviceAddress, requestId = completion.requestId)
 
 		adapter.onEnd(requestId = completion.requestId)
 	}
@@ -976,7 +906,7 @@ internal class BluetoothDeviceRpc(
 			val argument = request.arguments[collection.flowId] ?: return
 			if (argument.name != collection.parameterName || argument.job != null) return
 			_scope.launch(start = CoroutineStart.LAZY) {
-				collectFlowArgument(collection, argument.source)
+				collectFlowArgument(collection, argument)
 			}.also { argument.job = it }
 		}
 		job.invokeOnCompletion {
@@ -987,26 +917,28 @@ internal class BluetoothDeviceRpc(
 		job.start()
 	}
 
-	private suspend fun collectFlowArgument(collection: LapisRpcPacket.FlowParameter.Collection, source: Flow<*>) {
+	private suspend fun collectFlowArgument(collection: LapisRpcPacket.FlowParameter.Collection, argument: OutgoingFlowArgument) {
 		val (requestId, flowId, name) = collection
 		try {
-			interceptor.interceptIncomingFlowParameterCollection(deviceAddress, requestId, flowId, name)
-			source.collect { sendFlowParameterEmission(requestId, flowId, name, it) }
-			interceptor.interceptOutgoingFlowParameterCompletion(deviceAddress, requestId, flowId, name)
+			_interceptor.interceptIncomingFlowParameterCollection(_deviceAddress, requestId, flowId, name)
+			argument.source.collect { value ->
+				sendFlowParameterEmission(requestId, flowId, name, value, argument.elementType)
+			}
+			_interceptor.interceptOutgoingFlowParameterCompletion(_deviceAddress, requestId, flowId, name)
 			sendPacket(LapisRpcPacket.FlowParameter.Completion(requestId, flowId, name))
 		}
 		catch (e: Throwable) {
 			currentCoroutineContext().ensureActive()
 			val message = e.message ?: "Flow argument producer failed"
 			try {
-				interceptor.interceptOutgoingFlowParameterError(deviceAddress, requestId, flowId, name, message)
+				_interceptor.interceptOutgoingFlowParameterError(_deviceAddress, requestId, flowId, name, message)
 				sendPacket(LapisRpcPacket.FlowParameter.Error(requestId, flowId, name, message))
 			}
 			catch (failure: CancellationException) {
 				throw failure
 			}
 			catch (failure: Exception) {
-				logger.error(TAG, failure) { "Failed to send error for flow argument '$name' on request $requestId" }
+				_logger.error(TAG, failure) { "Failed to send error for flow argument '$name' on request $requestId" }
 			}
 		}
 	}
@@ -1020,7 +952,7 @@ internal class BluetoothDeviceRpc(
 	private fun processFlowParameterEmission(emission: LapisRpcPacket.FlowParameter.Emission) {
 		val argument = findIncomingFlowArgument(emission) ?: return
 		val value = try {
-			argument.serializer.deserialize(ByteArrayInputStream(emission.rawData))
+			emission.rawData?.let { bytes -> argument.serializer.deserialize(ByteArrayInputStream(bytes)) }
 		}
 		catch (e: Exception) {
 			argument.stop(e)
@@ -1028,8 +960,8 @@ internal class BluetoothDeviceRpc(
 		}
 		argument.emit(value)
 		_scope.launch {
-			interceptor.interceptIncomingFlowParameterEmission(
-				deviceAddress, emission.requestId, emission.flowId, emission.parameterName, value
+			_interceptor.interceptIncomingFlowParameterEmission(
+				_deviceAddress, emission.requestId, emission.flowId, emission.parameterName, value
 			)
 		}
 	}
@@ -1043,15 +975,15 @@ internal class BluetoothDeviceRpc(
 		}
 		argument?.job?.cancel(RemoteCancellationException("Remote peer stopped collecting flow argument '$name'"))
 		_scope.launch {
-			interceptor.interceptIncomingFlowParameterCancellation(deviceAddress, requestId, flowId, name)
+			_interceptor.interceptIncomingFlowParameterCancellation(_deviceAddress, requestId, flowId, name)
 		}
 	}
 
 	private fun processFlowParameterCompletion(completion: LapisRpcPacket.FlowParameter.Completion) {
 		findIncomingFlowArgument(completion)?.finish()
 		_scope.launch {
-			interceptor.interceptIncomingFlowParameterCompletion(
-				deviceAddress, completion.requestId, completion.flowId, completion.parameterName
+			_interceptor.interceptIncomingFlowParameterCompletion(
+				_deviceAddress, completion.requestId, completion.flowId, completion.parameterName
 			)
 		}
 	}
@@ -1059,8 +991,8 @@ internal class BluetoothDeviceRpc(
 	private fun processFlowParameterError(error: LapisRpcPacket.FlowParameter.Error) {
 		findIncomingFlowArgument(error)?.finish(LapisRemoteException(error.message))
 		_scope.launch {
-			interceptor.interceptIncomingFlowParameterError(
-				deviceAddress, error.requestId, error.flowId, error.parameterName, error.message
+			_interceptor.interceptIncomingFlowParameterError(
+				_deviceAddress, error.requestId, error.flowId, error.parameterName, error.message
 			)
 		}
 	}
@@ -1070,27 +1002,21 @@ internal class BluetoothDeviceRpc(
 		flowId: Int,
 		parameterName: String,
 		value: Any?,
+		declaredType: Type,
 	) {
-		logger.verbose(TAG) {
+		_logger.verbose(TAG) {
 			"sendArgumentEmission for flow $flowId, value: $value"
 		}
-
-		@Suppress("UNCHECKED_CAST")
-		val serializer = serializationStrategy.serializerForClass(if (value == null) Nothing::class else value::class) as? LapisSerializer<Any?> ?: error("No serializer registered for type: ${value?.let { it::class.qualifiedName } ?: "null"}")
-
-		val byteArrayOutputStream = ByteArrayOutputStream()
-		serializer.serialize(byteArrayOutputStream, value)
-		val serializedValue = byteArrayOutputStream.toByteArray()
 
 		val emission = LapisRpcPacket.FlowParameter.Emission(
 			requestId = requestId,
 			flowId = flowId,
 			parameterName = parameterName,
-			rawData = serializedValue,
+			rawData = serializeValue(value, declaredType),
 		)
 
-		interceptor.interceptOutgoingFlowParameterEmission(
-			deviceAddress = deviceAddress,
+		_interceptor.interceptOutgoingFlowParameterEmission(
+			deviceAddress = _deviceAddress,
 			requestId = requestId,
 			flowId = flowId,
 			parameterName = parameterName,
@@ -1098,6 +1024,16 @@ internal class BluetoothDeviceRpc(
 		)
 
 		sendPacket(emission)
+	}
+
+	private fun serializeValue(value: Any?, declaredType: Type): ByteArray? {
+		if (value == null) return null
+		// Keep the runtime-class serializer for existing non-generic contracts.
+		val declared = (declaredType as? ParameterizedType)?.let(_serializationStrategy::serializerForType)
+		@Suppress("UNCHECKED_CAST")
+		val serializer = (declared ?: _serializationStrategy.serializerForClass(value::class)) as? LapisSerializer<Any>
+			?: error("No serializer registered for RPC value of type $declaredType")
+		return ByteArrayOutputStream().also { output -> serializer.serialize(output, value) }.toByteArray()
 	}
 
 	private suspend fun sendPacket(
@@ -1112,7 +1048,7 @@ internal class BluetoothDeviceRpc(
 		val byteArrayOutputStream = ByteArrayOutputStream()
 		LapisPacketSerializer.serialize(byteArrayOutputStream, packet)
 
-		packetProcessor.sendPacketData(
+		_packetProcessor.sendPacketData(
 			type = packet.toType().byteValue,
 			payload = byteArrayOutputStream.toByteArray(),
 			methodMetadataAnnotations = methodMetadataAnnotations,
@@ -1137,19 +1073,19 @@ internal class BluetoothDeviceRpc(
 		return _returnTypeAdapters.firstOrNull { it.shouldIntercept(method) } ?: error("No adapter found for method: $method")
 	}
 
-	fun dispose(cause: CancellationException = CancellationException("RPC connection to '$deviceAddress' closed")) {
+	fun dispose(cause: CancellationException = CancellationException("RPC connection to '$_deviceAddress' closed")) {
 		if (!_disposed.compareAndSet(false, true)) {
 			return
 		}
 
-		logger.debug(TAG) {
-			"$deviceAddress: Disposing instance (hash: ${hashCode()})..."
+		_logger.debug(TAG) {
+			"$_deviceAddress: Disposing instance (hash: ${hashCode()})..."
 		}
 		synchronized(_handshakeLock) {
 			_handshake?.sent?.cancel(cause)
 			_handshake?.ready?.completeExceptionally(cause)
 		}
-		packetProcessor.dispose()
+		_packetProcessor.dispose()
 
 		_scope.cancel(cause)
 

@@ -1,19 +1,20 @@
 package com.elianfabian.lapisbt_rpc.method_adapter
 
 import com.elianfabian.lapisbt_rpc.model.LapisRequest
+import com.elianfabian.lapisbt_rpc.RpcMethodContract
 import java.lang.reflect.Method
+import java.lang.reflect.Type
 import kotlin.coroutines.cancellation.CancellationException
-import kotlin.reflect.KClass
 
 internal interface LapisMethodAdapter {
 
-	fun getOutputType(method: Method): KClass<*>
+	fun getOutputType(method: Method): Type
 
 	fun shouldIntercept(method: Method): Boolean
 
 	fun functionCall(
-		serviceInterface: Class<*>,
-		method: Method,
+		serviceName: String,
+		contract: RpcMethodContract,
 		args: Array<out Any?>?,
 	): Any
 

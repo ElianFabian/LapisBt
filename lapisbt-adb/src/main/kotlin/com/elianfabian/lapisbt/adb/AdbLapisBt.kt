@@ -54,7 +54,7 @@ internal fun LapisBt.Companion.createAdbInstance(
 	scope: CoroutineScope,
 	logger: LapisLogger,
 	initialLink: PeerLink? = null,
-	observeLinks: suspend (suspend (PeerLink) -> Unit) -> Unit,
+	observeLinks: suspend (onLink: suspend (link: PeerLink) -> Unit) -> Unit,
 ): LapisBt {
 	val links = MutableStateFlow(initialLink)
 	val environment = newSimulatedBluetoothEnvironment(createLogger = { logger })

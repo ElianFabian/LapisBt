@@ -23,7 +23,7 @@ object ApiBasedBluetoothCommunicationModule : ServiceModule {
 		val bluetoothPermissionController = serviceBinder.lookup<BluetoothPermissionController>()
 		val accessFineLocationPermissionController = serviceBinder.lookup<AccessFineLocationPermissionController>()
 		val storageController = serviceBinder.lookup<StorageController>()
-		val lapisBtRpc = LapisBtRpc.newInstance(lapisBt)
+		val lapisBtRpc = LapisBtRpc.newInstance()
 
 		val manualBluetoothCommunicationViewModel = ApiBasedBluetoothCommunicationViewModel(
 			androidHelper = androidHelper,

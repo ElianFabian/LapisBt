@@ -127,27 +127,19 @@ internal fun Method.isSuspend(): Boolean {
 	return Continuation::class.java.isAssignableFrom(parameterTypes.last())
 }
 
-internal fun Type.extractFirstGenericArgument(): Class<*> {
-	return when (this) {
-		is ParameterizedType -> {
-			when (val actualType = actualTypeArguments.first()) {
-				is Class<*> -> actualType
-				is ParameterizedType -> actualType.rawType as? Class<*> ?: error("Cannot determine return type of suspend function $this")
-				is WildcardType -> actualType.lowerBounds.firstOrNull() as? Class<*> ?: actualType.upperBounds.firstOrNull() as? Class<*> ?: error("Cannot determine return type of suspend function $this")
-				else -> Any::class.java
-			}
-		}
-		else -> error("Unsupported return type: $this")
-	}
+internal fun Type.extractFirstGenericArgument(): Type {
+	val argument = (this as? ParameterizedType)?.actualTypeArguments?.firstOrNull()
+		?: error("Expected a generic RPC type: $this")
+	return if (argument is WildcardType) argument.lowerBounds.firstOrNull() ?: argument.upperBounds.first() else argument
 }
 
-internal fun Method.getSuspendReturnType(): Class<*> {
+internal fun Method.getSuspendReturnType(): Type {
 	check(isSuspend()) {
 		"Method $this is not a suspend function"
 	}
 	return genericParameterTypes.last().extractFirstGenericArgument()
 }
 
-internal fun Method.getFlowReturnType(): Class<*> {
+internal fun Method.getFlowReturnType(): Type {
 	return genericReturnType.extractFirstGenericArgument()
 }

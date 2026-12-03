@@ -14,8 +14,8 @@ import com.elianfabian.lapisbt.feature.api_based_bluetooth_communication.data.Si
 import com.elianfabian.lapisbt.feature.api_based_bluetooth_communication.data.SimpleBluetoothRpcServer
 import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.lapisbt_rpc.LapisBtRpc
-import com.elianfabian.lapisbt_rpc.registerBluetoothServerService
-import com.elianfabian.lapisbt_rpc.unregisterBluetoothServerService
+import com.elianfabian.lapisbt_rpc.getClient
+import com.elianfabian.lapisbt_rpc.registerServer
 import com.zhuinden.flowcombinetuplekt.combineTuple
 import com.zhuinden.simplestack.ScopedServices
 import kotlinx.coroutines.CancellationException
@@ -48,6 +48,7 @@ class ApiBasedBluetoothCommunicationViewModel(
 	override fun onServiceRegistered() {
 		println("$$$ ManualBluetoothCommunicationViewModel created")
 		lapisBt.stopScan()
+		lapisBtRpc.registerServer<SimpleBluetoothRpc>(SimpleBluetoothRpcServer(androidHelper))
 
 		_scope.launch {
 			storageController.getBluetoothAddress()?.also { address ->
@@ -67,21 +68,6 @@ class ApiBasedBluetoothCommunicationViewModel(
 			lapisBt.events.collect { event ->
 				println("$$$ Received Bluetooth event: $event")
 				when (event) {
-					is LapisBt.Event.OnDeviceConnected -> {
-						println("$$$ Device connected event received for device: ${event.device}")
-						if (_deviceSelection.value == DeviceSelection.None) {
-							_deviceSelection.value = DeviceSelection.Device(event.device)
-						}
-
-						val bluetoothRpcServer = SimpleBluetoothRpcServer(
-							androidHelper = androidHelper,
-						)
-
-						lapisBtRpc.registerBluetoothServerService<SimpleBluetoothRpc>(
-							deviceAddress = event.device.address,
-							server = bluetoothRpcServer,
-						)
-					}
 					is LapisBt.Event.OnDeviceDisconnected -> {
 						androidHelper.showToast("Device disconnected: '${event.device.name}'")
 
@@ -239,11 +225,7 @@ class ApiBasedBluetoothCommunicationViewModel(
 								serviceUuid = ConnectionUuid,
 							)
 						}
-						when (result) {
-							is LapisBt.ConnectionResult.ConnectionEstablished -> {
-							}
-							else -> Unit
-						}
+						attachRpc(result)
 					}
 				}
 			}
@@ -286,12 +268,7 @@ class ApiBasedBluetoothCommunicationViewModel(
 						)
 					}
 					println("$$$ Connection result1: $result")
-					when (result) {
-						is LapisBt.ConnectionResult.ConnectionEstablished -> {
-
-						}
-						else -> Unit
-					}
+					attachRpc(result)
 				}
 			}
 			is ApiBasedBluetoothCommunicationAction.ClickScannedDevice -> {
@@ -318,11 +295,7 @@ class ApiBasedBluetoothCommunicationViewModel(
 						)
 					}
 
-					when (result) {
-						is LapisBt.ConnectionResult.ConnectionEstablished -> {
-						}
-						else -> Unit
-					}
+					attachRpc(result)
 				}
 			}
 			is ApiBasedBluetoothCommunicationAction.LongClickPairedDevice -> {
@@ -466,16 +439,29 @@ class ApiBasedBluetoothCommunicationViewModel(
 		}
 	}
 
-	private fun performRpcAction(block: suspend (SimpleBluetoothRpc) -> Unit) {
+	private fun attachRpc(result: LapisBt.ConnectionResult) {
+		val connected = result as? LapisBt.ConnectionResult.ConnectionEstablished ?: return
+		val session = connected.session?.takeIf { session -> session.isConnected } ?: return
+		try {
+			lapisBtRpc.attach(session)
+		}
+		catch (e: IllegalStateException) {
+			if (session.isConnected) throw e
+			return
+		}
+		_deviceSelection.update { selection ->
+			if (selection == DeviceSelection.None) DeviceSelection.Device(connected.device) else selection
+		}
+	}
+
+	private fun performRpcAction(block: suspend (client: SimpleBluetoothRpc) -> Unit) {
 		val selectedDevice = _deviceSelection.value
 		if (selectedDevice is DeviceSelection.Device) {
-			val apiClient = lapisBtRpc.getOrCreateBluetoothClientService(
-				deviceAddress = selectedDevice.device.address,
-				serviceInterface = SimpleBluetoothRpc::class,
-			)
 			_scope.launch {
 				try {
-					block(apiClient)
+					val connection = lapisBtRpc.connections.value[selectedDevice.device.address]
+						?: error("No active RPC connection for ${selectedDevice.device.name}")
+					block(connection.getClient<SimpleBluetoothRpc>())
 				}
 				catch (e: Exception) {
 					addLog("Error: ${e.message}")
@@ -488,21 +474,18 @@ class ApiBasedBluetoothCommunicationViewModel(
 		}
 	}
 
-	private fun startFlowRpc(key: String, block: (SimpleBluetoothRpc) -> Flow<Any>) {
+	private fun startFlowRpc(key: String, block: (client: SimpleBluetoothRpc) -> Flow<Any>) {
 		val selectedDevice = _deviceSelection.value
 		if (selectedDevice is DeviceSelection.Device) {
 			if (_activeFlowJobs.containsKey(key)) return
 
-			val apiClient = lapisBtRpc.getOrCreateBluetoothClientService(
-				deviceAddress = selectedDevice.device.address,
-				serviceInterface = SimpleBluetoothRpc::class,
-			)
-
 			val job = _scope.launch {
 				try {
+					val connection = lapisBtRpc.connections.value[selectedDevice.device.address]
+						?: error("No active RPC connection for ${selectedDevice.device.name}")
 					_rpcTestState.update { it.copy(activeFlows = it.activeFlows + key) }
 					addLog("Started flow: $key")
-					block(apiClient).collect { value ->
+					block(connection.getClient<SimpleBluetoothRpc>()).collect { value ->
 						_rpcTestState.update { it.copy(latestValues = it.latestValues + (key to value.toString())) }
 					}
 				}

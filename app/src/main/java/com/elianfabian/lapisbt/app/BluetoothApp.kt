@@ -10,7 +10,7 @@ import com.elianfabian.lapisbt.app.common.util.simplestack.compose.BasePreview
 
 @Composable
 fun BluetoothApp(
-	content: @Composable (PaddingValues) -> Unit = {},
+	content: @Composable (padding: PaddingValues) -> Unit = {},
 ) {
 	Scaffold(
 		modifier = Modifier
