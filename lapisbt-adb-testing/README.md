@@ -2,6 +2,8 @@
 
 This test opens one insecure RFCOMM service through LapisBt in two Android processes. A connects to B and both exchange text. B closes the first session, A observes EOF and connects again, and the two peers exchange a second set of messages. B also stops a listener while it is waiting for a connection.
 
+The test then attaches RPC to two successive sessions. A exchanges text and null values with B on both connections, and both peers verify that disconnecting removes the old RPC connection.
+
 Use the [AdbPeerLink 0.3.0 host runner](https://github.com/ElianFabian/AdbPeerLink/tree/0.3.0).
 Build the test APK from the LapisBt root and install it in
 the personal profile on the chosen devices. Replace the example serials with the values from

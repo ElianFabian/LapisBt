@@ -1,4 +1,4 @@
-param([switch] $AutomaticEncryption)
+param([switch] $AutomaticEncryption, [switch] $ExplicitSessions)
 
 # --- Infrastructure ---
 $PowerAdbPath = $env:PowerAdbPath
@@ -47,12 +47,18 @@ Invoke-LapisHardwareTests -TestDevices @($clientDevice, $serverDevice) -ApkPath 
         $connected = Get-LapisState -SerialNumber $SerialNumber -Name 'get-connected-devices' | ConvertFrom-Json
         $connected -contains $Address
     }
+    $rpcAttached = {
+        param([string] $SerialNumber, [string] $Address)
+        $attached = Get-LapisState -SerialNumber $SerialNumber -Name 'get-attached-rpc-peers' | ConvertFrom-Json
+        $attached -contains $Address
+    }
     $connect = {
         param([bool] $ConfigureEncryption = $false)
         Invoke-LapisAction -SerialNumber $serverDevice.SerialNumber -Action 'start-server' -Extras {
             New-AdbBundlePair -Key 'uuid' -String $uuid
             New-AdbBundlePair -Key 'address' -String $clientDevice.Address
             New-AdbBundlePair -Key 'configureAutomaticEncryption' -Boolean $ConfigureEncryption
+            New-AdbBundlePair -Key 'useSessionRpc' -Boolean $ExplicitSessions.IsPresent
         }
         Wait-LapisCondition -Description 'the RPC listener' -Check {
             $result = Get-LapisState -SerialNumber $serverDevice.SerialNumber -Name 'get-last-listen-result'
@@ -65,6 +71,7 @@ Invoke-LapisHardwareTests -TestDevices @($clientDevice, $serverDevice) -ApkPath 
             New-AdbBundlePair -Key 'address' -String $serverDevice.Address
             New-AdbBundlePair -Key 'uuid' -String $uuid
             New-AdbBundlePair -Key 'configureAutomaticEncryption' -Boolean $ConfigureEncryption
+            New-AdbBundlePair -Key 'useSessionRpc' -Boolean $ExplicitSessions.IsPresent
         }
 
         Wait-LapisCondition -Description 'the RPC connection on both phones' -Check {
@@ -73,7 +80,11 @@ Invoke-LapisHardwareTests -TestDevices @($clientDevice, $serverDevice) -ApkPath 
                 throw "RFCOMM connection failed with $result."
             }
             (& $peerConnected $clientDevice.SerialNumber $serverDevice.Address) -and
-                (& $peerConnected $serverDevice.SerialNumber $clientDevice.Address)
+                (& $peerConnected $serverDevice.SerialNumber $clientDevice.Address) -and
+                (-not $ExplicitSessions -or (
+                    (& $rpcAttached $clientDevice.SerialNumber $serverDevice.Address) -and
+                    (& $rpcAttached $serverDevice.SerialNumber $clientDevice.Address)
+                ))
         }
     }
 
@@ -146,10 +157,14 @@ Invoke-LapisHardwareTests -TestDevices @($clientDevice, $serverDevice) -ApkPath 
         }
         Wait-LapisCondition -Description 'both phones to release the old RPC connection' -Check {
             -not (& $peerConnected $clientDevice.SerialNumber $serverDevice.Address) -and
-                -not (& $peerConnected $serverDevice.SerialNumber $clientDevice.Address)
+                -not (& $peerConnected $serverDevice.SerialNumber $clientDevice.Address) -and
+                (-not $ExplicitSessions -or (
+                    -not (& $rpcAttached $clientDevice.SerialNumber $serverDevice.Address) -and
+                    -not (& $rpcAttached $serverDevice.SerialNumber $clientDevice.Address)
+                ))
         }
 
-        & $connect
+        & $connect ($ExplicitSessions -and $AutomaticEncryption)
         Invoke-LapisAction -SerialNumber $clientDevice.SerialNumber -Action 'call-greet' -Extras {
             New-AdbBundlePair -Key 'address' -String $serverDevice.Address
             New-AdbBundlePair -Key 'name' -String 'reconnected peer'

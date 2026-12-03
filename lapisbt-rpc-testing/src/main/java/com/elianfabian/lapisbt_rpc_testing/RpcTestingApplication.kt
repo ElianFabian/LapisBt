@@ -6,32 +6,38 @@ import com.elianfabian.lapisbt.logger.LapisLogger
 import com.elianfabian.lapisbt.model.BluetoothDevice
 import com.elianfabian.lapisbt_rpc.LapisBtRpc
 import com.elianfabian.lapisbt_rpc.LapisInterceptor
+import com.elianfabian.lapisbt_rpc.registerServer
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Duration.Companion.seconds
 
 class RpcTestingApplication : Application() {
 
 	lateinit var lapisBt: LapisBt
 		private set
 
-	lateinit var lapisBtRpc: LapisBtRpc
-		private set
-
 	val handshakeCount = AtomicInteger()
+	private val _interceptor = object : LapisInterceptor {
+		override suspend fun interceptHandshakeSuccess(
+			deviceAddress: BluetoothDevice.Address,
+			remotePublicKeyBytes: ByteArray,
+			sharedSecret: ByteArray,
+			sessionKey: ByteArray?,
+		) {
+			handshakeCount.incrementAndGet()
+		}
+	}
+
+	val lapisBtRpc by lazy { LapisBtRpc.newInstance(lapisBt, interceptor = _interceptor) }
+	val sessionRpc by lazy {
+		LapisBtRpc.newInstance(interceptor = _interceptor, callTimeout = 10.seconds).apply {
+			registerServer<TestService>(TestServiceServer())
+			registerServer<SecondaryService>(SecondaryServiceServer())
+		}
+	}
 
 	override fun onCreate() {
 		super.onCreate()
-
 		lapisBt = LapisBt.newInstance(this, logger = LapisLogger.android())
-		lapisBtRpc = LapisBtRpc.newInstance(lapisBt, interceptor = object : LapisInterceptor {
-			override suspend fun interceptHandshakeSuccess(
-				deviceAddress: BluetoothDevice.Address,
-				remotePublicKeyBytes: ByteArray,
-				sharedSecret: ByteArray,
-				sessionKey: ByteArray?,
-			) {
-				handshakeCount.incrementAndGet()
-			}
-		})
 	}
 }
 

@@ -10,6 +10,12 @@ import com.elianfabian.lapisbt.LapisBtSession
 import com.elianfabian.lapisbt.adb.createBluetoothPeer
 import com.elianfabian.lapisbt.adb.newSimulatedInstanceOverAdb
 import com.elianfabian.lapisbt.model.BluetoothDevice
+import com.elianfabian.lapisbt_rpc.LapisBtRpc
+import com.elianfabian.lapisbt_rpc.annotation.LapisMethod
+import com.elianfabian.lapisbt_rpc.annotation.LapisParam
+import com.elianfabian.lapisbt_rpc.annotation.LapisRpc
+import com.elianfabian.lapisbt_rpc.getClient
+import com.elianfabian.lapisbt_rpc.registerServer
 import com.elianfabian.testing.HardwareTestService
 import java.io.DataInputStream
 import java.util.UUID
@@ -19,6 +25,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 class AdbBluetoothTestService : HardwareTestService() {
 	override val notificationTitle = "LapisBt ADB test"
@@ -48,7 +55,7 @@ class AdbBluetoothTestService : HardwareTestService() {
 		try {
 			val peerId = link.localPeer.id
 			val localAddress = requireNotNull(link.localPeer.metadata)
-			withTimeout(25_000.milliseconds) {
+			withTimeout(40_000.milliseconds) {
 				val remotePeer = link.peers.first { peers -> peers.any { it.id != peerId } }.single()
 				val remoteAddress = BluetoothDevice.Address(requireNotNull(remotePeer.metadata))
 				check(remoteAddress.value != localAddress)
@@ -113,11 +120,47 @@ class AdbBluetoothTestService : HardwareTestService() {
 						check(serviceUuid !in lapisBt.activeBluetoothServersUuids.value)
 					}
 				}
+				testRpcReconnect(lapisBt, remoteAddress, initiator = peerId == "A")
 			}
-			Log.i(TAG, "$peerId ($localAddress) passed scan, exchange, EOF, and reconnect")
+			Log.i(TAG, "$peerId ($localAddress) passed scan, exchange, EOF, and RPC reconnect")
 		}
 		finally {
 			lapisBt.dispose()
+		}
+	}
+
+	private suspend fun testRpcReconnect(lapisBt: LapisBt, remoteAddress: BluetoothDevice.Address, initiator: Boolean) {
+		val rpc = LapisBtRpc.newInstance(callTimeout = 5.seconds)
+		try {
+			if (!initiator) {
+				rpc.registerServer<EchoRpc>(object : EchoRpc {
+					override suspend fun echo(text: String?): String? = text
+				})
+			}
+			var previousSession: LapisBtSession? = null
+			repeat(2) { attempt ->
+				val session = if (initiator) {
+					lapisBt.connectToDeviceWithoutPairing(remoteAddress, serviceUuid, maxRetries = 6).session()
+				} else {
+					lapisBt.startBluetoothServerWithoutPairing("ADB RPC test", serviceUuid).session()
+				}
+				check(previousSession !== session)
+				previousSession = session
+				val connection = rpc.attach(session)
+				check(rpc.connections.value[remoteAddress] === connection)
+				if (initiator) {
+					val echo = connection.getClient<EchoRpc>()
+					val text = "RPC connection ${attempt + 1}"
+					check(echo.echo(text) == text)
+					check(echo.echo(null) == null)
+					check(session.disconnect())
+				}
+				rpc.connections.first { connections -> remoteAddress !in connections }
+				lapisBt.activeSessions.first { sessions -> remoteAddress !in sessions }
+			}
+		}
+		finally {
+			rpc.dispose()
 		}
 	}
 
@@ -143,4 +186,10 @@ class AdbBluetoothTestService : HardwareTestService() {
 		const val TAG = "AdbBluetoothTest"
 		val serviceUuid: UUID = UUID.fromString("48449279-c25e-4e51-8f72-7744b9d1c2ce")
 	}
+}
+
+@LapisRpc("adb-echo")
+internal interface EchoRpc {
+	@LapisMethod("echo")
+	suspend fun echo(@LapisParam("text") text: String?): String?
 }

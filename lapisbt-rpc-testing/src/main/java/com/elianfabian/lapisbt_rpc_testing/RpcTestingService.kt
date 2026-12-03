@@ -4,8 +4,8 @@ import android.content.Intent
 import android.util.Log
 import com.elianfabian.lapisbt.LapisBt
 import com.elianfabian.lapisbt.model.BluetoothDevice
-import com.elianfabian.lapisbt_rpc.LapisBtRpc
 import com.elianfabian.lapisbt_rpc.LapisEncryption
+import com.elianfabian.lapisbt_rpc.getClient
 import com.elianfabian.lapisbt_rpc.getOrCreateBluetoothClientService
 import com.elianfabian.lapisbt_rpc.registerBluetoothServerService
 import com.elianfabian.lapisbt_rpc.unregisterBluetoothServerService
@@ -21,6 +21,7 @@ class RpcTestingService : HardwareTestService() {
 	override val notificationTitle = "LapisBt RPC hardware tests"
 	private val lapisBt by lazy { application.lapisBt }
 	private val lapisBtRpc by lazy { application.lapisBtRpc }
+	private var _useSessionRpc = false
 
 	companion object {
 		const val TAG = "RpcTestingService"
@@ -34,6 +35,9 @@ class RpcTestingService : HardwareTestService() {
 		testScope.launch {
 			lapisBt.events.collect { event ->
 				Log.i(TAG, "Bluetooth event: $event")
+				if (_useSessionRpc) {
+					return@collect
+				}
 				when (event) {
 					is LapisBt.Event.OnDeviceConnected -> {
 						Log.i(TAG, "Registering RPC services for ${event.device.address}")
@@ -63,11 +67,14 @@ class RpcTestingService : HardwareTestService() {
 	}
 
 	override suspend fun handleCommand(action: String, intent: Intent) {
-		val address = intent.getStringExtra("address")?.let { BluetoothDevice.Address(it) }
-		val uuid = intent.getStringExtra("uuid")?.let { UUID.fromString(it) }
-		if ((action == "start-server" || action == "connect-device") &&
-			address != null && intent.getBooleanExtra("configureAutomaticEncryption", false)) {
-			lapisBtRpc.setEncryption(address, LapisEncryption.automatic())
+		val address = intent.getStringExtra("address")?.let { value -> BluetoothDevice.Address(value) }
+		val uuid = intent.getStringExtra("uuid")?.let { value -> UUID.fromString(value) }
+		val automaticEncryption = intent.getBooleanExtra("configureAutomaticEncryption", false)
+		if (action == "start-server" || action == "connect-device") {
+			_useSessionRpc = intent.getBooleanExtra("useSessionRpc", false)
+			if (!_useSessionRpc && address != null && automaticEncryption) {
+				lapisBtRpc.setEncryption(address, LapisEncryption.automatic())
+			}
 		}
 
 		when (action) {
@@ -75,6 +82,7 @@ class RpcTestingService : HardwareTestService() {
 				if (uuid != null) {
 					lastListenResult.value = null
 					val result = lapisBt.startBluetoothServerWithoutPairing("RpcTest", uuid)
+					attachIfExplicit(result, automaticEncryption)
 					lastListenResult.value = result::class.simpleName
 				}
 			}
@@ -85,6 +93,7 @@ class RpcTestingService : HardwareTestService() {
 				if (address != null && uuid != null) {
 					lastConnectResult.value = null
 					val result = lapisBt.connectToDeviceWithoutPairing(address, uuid, maxRetries = 6, retryDelay = 1.seconds)
+					attachIfExplicit(result, automaticEncryption)
 					lastConnectResult.value = result::class.simpleName
 				}
 			}
@@ -93,7 +102,7 @@ class RpcTestingService : HardwareTestService() {
 			}
 			"call-greet" -> {
 				address?.let {
-					val service = lapisBtRpc.getOrCreateBluetoothClientService<TestService>(it)
+					val service = client<TestService>(it)
 					val name = intent.getStringExtra("name") ?: "World"
 					val result = service.greet(name)
 					logResult("call-greet", result)
@@ -101,7 +110,7 @@ class RpcTestingService : HardwareTestService() {
 			}
 			"call-add" -> {
 				address?.let {
-					val service = lapisBtRpc.getOrCreateBluetoothClientService<TestService>(it)
+					val service = client<TestService>(it)
 					val a = intent.getIntExtra("a", 0)
 					val b = intent.getIntExtra("b", 0)
 					val result = service.add(a, b)
@@ -110,7 +119,7 @@ class RpcTestingService : HardwareTestService() {
 			}
 			"call-counter" -> {
 				address?.let {
-					val service = lapisBtRpc.getOrCreateBluetoothClientService<TestService>(it)
+					val service = client<TestService>(it)
 					val results = mutableListOf<Int>()
 					service.counter().collect { count -> results.add(count) }
 					logResult("call-counter", results.toString())
@@ -118,21 +127,21 @@ class RpcTestingService : HardwareTestService() {
 			}
 			"call-get-request-info" -> {
 				address?.let {
-					val service = lapisBtRpc.getOrCreateBluetoothClientService<TestService>(it)
+					val service = client<TestService>(it)
 					val result = service.getRequestInfo()
 					logResult("call-get-request-info", result)
 				}
 			}
 			"call-ping" -> {
 				address?.let {
-					val service = lapisBtRpc.getOrCreateBluetoothClientService<SecondaryService>(it)
+					val service = client<SecondaryService>(it)
 					val result = service.ping()
 					logResult("call-ping", result)
 				}
 			}
 			"call-process-flow" -> {
 				address?.let { address ->
-					val service = lapisBtRpc.getOrCreateBluetoothClientService<TestService>(address)
+					val service = client<TestService>(address)
 					val dataArray = intent.getIntArrayExtra("data") ?: intArrayOf()
 					val dataFlow = flow {
 						dataArray.forEach { emit(it) }
@@ -142,6 +151,22 @@ class RpcTestingService : HardwareTestService() {
 				}
 			}
 		}
+	}
+
+	private fun attachIfExplicit(result: LapisBt.ConnectionResult, automaticEncryption: Boolean) {
+		if (_useSessionRpc && result is LapisBt.ConnectionResult.ConnectionEstablished) {
+			val session = checkNotNull(result.session)
+			val encryption = if (automaticEncryption) LapisEncryption.automatic() else null
+			application.rpcTestingApp.sessionRpc.attach(session, encryption)
+		}
+	}
+
+	private inline fun <reified T : Any> client(address: BluetoothDevice.Address): T {
+		if (_useSessionRpc) {
+			val rpc = application.rpcTestingApp.sessionRpc
+			return rpc.connections.value.getValue(address).getClient<T>()
+		}
+		return lapisBtRpc.getOrCreateBluetoothClientService<T>(address)
 	}
 
 	private fun logResult(action: String, result: String) {

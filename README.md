@@ -218,6 +218,8 @@ Use `rpc.registerServer<T>()` to expose a local implementation to current and fu
 
 `connection.getServerByName(name)` reads a local implementation available to that peer. `connection.awaitServerByName(name)` waits for it to be registered or for the connection to close. Incoming requests have a separate registration timeout, configured through `LapisBtRpcConfig.serverServiceRegistrationTimeout`.
 
+RPC calls that transmit null arguments, return values, or flow elements require the null-aware protocol on both endpoints. Upgrade both endpoints before sending null values.
+
 `LapisBtRpc.newInstance(lapisBt)` starts RPC automatically for applications using the address-based API.
 
 ## Advanced Features
@@ -241,7 +243,7 @@ On Windows, connect two physical Android phones to ADB and set `PowerAdbPath` to
 The harnesses run in the background and show a silent, low-priority notification with the current test and the phone's role. The notification disappears when the harness finishes. Turn on Bluetooth beforehand on phones that require a manual toggle. Discovery on Android 11 and older requires Location to be enabled. The core harness grants background location to its test app on Android 10 and 11. [Android Bluetooth permissions](https://developer.android.com/develop/connectivity/bluetooth/bt-permissions)
 
 - [Core harness](lapisbt-testing/LapisTests.tests.ps1) checks scanning, connection and byte transfer. With an Android 13 or newer client, it also turns that phone's Bluetooth off during a read, turns it back on, and verifies byte transfer after reconnecting.
-- [RPC harness](lapisbt-rpc-testing/RpcTesting.ps1) checks unary calls, flow parameters and return values, and a new call after reconnecting. Run `./lapisbt-rpc-testing/RpcTesting.ps1 -AutomaticEncryption` to verify that both phones complete a fresh handshake on reconnect without reapplying the policy.
+- [RPC harness](lapisbt-rpc-testing/RpcTesting.ps1) checks unary calls, flow parameters and return values, and a new call after reconnecting. Pass `-ExplicitSessions` to exercise `attach` on both phones and verify that each RPC connection disappears after disconnecting. Add `-AutomaticEncryption` to verify a fresh handshake on each connection. In address-based mode the harness retains the encryption policy across reconnects.
 
 If a phone's Android build ends discovery while the test app is in the background, run the core harness with `-SkipDiscoveryOn <adb-serial>` to skip discovery on that phone and keep it in the two-phone connection and I/O tests.
 

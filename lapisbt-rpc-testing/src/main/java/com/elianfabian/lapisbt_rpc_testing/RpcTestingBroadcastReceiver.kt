@@ -23,6 +23,9 @@ class RpcTestingBroadcastReceiver : BroadcastReceiver() {
 			"get-connected-devices" -> {
 				gson.toJson(lapisBt.connectedDevices.value.map { it.address.value })
 			}
+			"get-attached-rpc-peers" -> {
+				gson.toJson(rpcTestingApp.sessionRpc.connections.value.keys.map { address -> address.value })
+			}
 			"get-activeBluetoothServersUuids" -> {
 				gson.toJson(lapisBt.activeBluetoothServersUuids.value)
 			}

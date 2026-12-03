@@ -31,6 +31,7 @@ android {
 
 dependencies {
 	implementation(project(":lapisbt-adb"))
+	implementation(project(":lapisbt-rpc"))
 	implementation(libs.androidx.coreKtx)
 	implementation(libs.kotlinxCoroutinesAndroid)
 }
