@@ -40,8 +40,14 @@ val adbPeerLinkCheckout = providers.gradleProperty("adbPeerLinkCheckout").orElse
 adbPeerLinkCheckout.orNull?.takeIf { it.isNotBlank() }?.let { checkout ->
 	includeBuild(checkout) {
 		dependencySubstitution {
-			substitute(module("dev.adbpeerlink:adbpeerlink")).using(project(":adbpeerlink"))
+			substitute(module("com.github.ElianFabian.AdbPeerLink:adbpeerlink")).using(project(":adbpeerlink"))
 		}
 	}
+}
+
+if (!adbPeerLinkCheckout.orNull.isNullOrBlank() ||
+	providers.gradleProperty("lapisbtAdb").orNull.toBoolean() ||
+	providers.gradleProperty("lapisbtAdbSample").orNull.toBoolean()
+) {
 	include(":lapisbt-adb", ":lapisbt-adb-testing")
 }

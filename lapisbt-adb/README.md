@@ -1,8 +1,9 @@
 # Simulated LapisBt over ADB
 
 The optional `lapisbt-adb` module supplies a LapisBt instance for Android devices connected
-to the same AdbPeerLink host. In this branch, configure `adbPeerLinkCheckout` as described in
-the [test harness instructions](../lapisbt-adb-testing/README.md) to include the module.
+to the same AdbPeerLink host. Set `lapisbtAdb=true` as a Gradle property to include the module.
+It resolves AdbPeerLink 0.3.0 from JitPack. For local AdbPeerLink development, set
+`adbPeerLinkCheckout` to substitute a checkout.
 
 Add it to the app variant used for development:
 

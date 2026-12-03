@@ -441,7 +441,7 @@ internal class LapisBtImpl(
 			return false
 		}
 
-		if (!ownsSocket(deviceAddress, clientSocket)) {
+		if (_activeSessions.value[deviceAddress]?.socket !== clientSocket) {
 			return false
 		}
 

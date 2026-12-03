@@ -49,7 +49,7 @@ public fun LapisBt.Companion.newSimulatedInstanceOverAdb(
 	onLink(link)
 }
 
-private fun LapisBt.Companion.createAdbInstance(
+internal fun LapisBt.Companion.createAdbInstance(
 	peer: Peer,
 	scope: CoroutineScope,
 	logger: LapisLogger,

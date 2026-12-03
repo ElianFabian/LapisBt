@@ -27,7 +27,7 @@ android {
 
 dependencies {
 	api(project(":lapisbt"))
-	api("dev.adbpeerlink:adbpeerlink:0.2.0")
+	api("com.github.ElianFabian.AdbPeerLink:adbpeerlink:0.3.0")
 	api(libs.kotlinxCoroutinesCore)
 	implementation(libs.androidx.annotationJvm)
 	implementation(libs.kotlinxCoroutinesAndroid)
